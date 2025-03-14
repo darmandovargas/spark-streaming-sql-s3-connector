@@ -31,7 +31,7 @@ import scala.util.control.NonFatal
 import com.amazonaws.spark.sql.streaming.connector.{FileMetadata, S3ConnectorSourceOptions}
 import com.amazonaws.spark.sql.streaming.connector.Utils.{convertTimestampToMills, reportTimeTaken, shutdownAndAwaitTermination}
 import com.amazonaws.spark.sql.streaming.connector.client.AsyncQueueConsumerResults.AsyncQueueConsumerResult
-import com.amazonaws.spark.sql.streaming.connector.client.AsyncSqsClientImpl.{MAX_EVENT_TIME_SKEW_MS, MAX_POOL_SIZE, MAX_SQS_BATCH_SIZE}
+import com.amazonaws.spark.sql.streaming.connector.client.AsyncSqsClientImpl.{MAX_EVENT_TIME_SKEW_MS, MAX_SQS_BATCH_SIZE}
 import org.json4s.{DefaultFormats, MappingException}
 import org.json4s.JsonAST.JValue
 import org.json4s.jackson.JsonMethods.parse
@@ -49,7 +49,7 @@ class AsyncSqsClientImpl[T] (client: SqsAsyncClient,
   override val queueUrl: String = sourceOptions.queueUrl
 
 
-  val poolSize: Int = math.min(sourceOptions.sqsMaxConcurrency, MAX_POOL_SIZE)
+  val poolSize: Int = math.min(sourceOptions.sqsMaxConcurrency, sourceOptions.sqsMaxPoolSize)
 
   override val metrics: AsyncClientMetrics = AsyncSqsClientMetricsImpl()
 
@@ -453,21 +453,22 @@ class AsyncSqsClientImpl[T] (client: SqsAsyncClient,
       .receiptHandle(messageId.asInstanceOf[String])
       .visibilityTimeout(visibilityTimeoutSeconds).build
 
+    val result = new CompletableFuture[Boolean]()
     client.changeMessageVisibility(messageVisibilityReq)
-      .handle[Boolean](
-        (_, visibilityException) => {
+      .handle[Boolean]((_, visibilityException) => {
           if (visibilityException != null) {
             logError(s"Exception while setMessageVisibility message ${messageId}", visibilityException)
             metrics.setMessageVisibilityFailedCounter.inc()
-            false
+            result.complete(false)
           }
           else {
             logDebug(s"setMessageVisibility message success: ${messageId}")
             metrics.setMessageVisibilityCounter.inc()
-            true
+            result.complete(true)
           }
-        }
-      )
+          true
+        })
+    result
   }
 
   override def consume(
@@ -487,7 +488,6 @@ class AsyncSqsClientImpl[T] (client: SqsAsyncClient,
 }
 
 object AsyncSqsClientImpl {
-  val MAX_POOL_SIZE = 200
   val MAX_SQS_BATCH_SIZE = 10 // limit in sqs async client - up to 10 per batch
   // An eventTime further ahead than this is clamped to now: a forged far-future time would raise the
   // cache's latest timestamp and make later real events look expired.
