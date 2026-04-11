@@ -315,11 +315,12 @@ class AsyncSqsClientSuite extends S3ConnectorTestBase{
     val ret = asyncClient.consume(
       (data: FileMetadata[String]) => {
         pathList.append(data.filePath)
+        true
       }
     ).get
 
     ret.size shouldBe createBatchSize
-    ret.foreach(r => r shouldBe  AsyncQueueConsumerResults.Ok)
+    ret.foreach(r => r shouldBe AsyncQueueConsumerResults.NewFile)
     pathList.size shouldBe createBatchSize
     pathList.foreach(p => p shouldEqual "s3://testbucket/valPartition=part1678486410_0/part-00000-created.csv")
     verify(mockAsyncClient, times(1)).receiveMessage(
@@ -343,7 +344,7 @@ class AsyncSqsClientSuite extends S3ConnectorTestBase{
     setMockReceiveMassageResponse(mockAsyncClient, futureMsg, 1)
 
     val before = System.currentTimeMillis()
-    asyncClient.consume((data: FileMetadata[String]) => timestamps.append(data.timestampMs)).get
+    asyncClient.consume((data: FileMetadata[String]) => { timestamps.append(data.timestampMs); true }).get
     val after = System.currentTimeMillis()
 
     timestamps.size shouldBe 1
@@ -360,7 +361,7 @@ class AsyncSqsClientSuite extends S3ConnectorTestBase{
       .build
     val timestamps = new ArrayBuffer[Long]()
     setMockReceiveMassageResponse(mockAsyncClient, msg, 1)
-    asyncClient.consume((data: FileMetadata[String]) => timestamps.append(data.timestampMs)).get
+    asyncClient.consume((data: FileMetadata[String]) => { timestamps.append(data.timestampMs); true }).get
     timestamps shouldBe Seq(soon)
   }
 
@@ -371,7 +372,7 @@ class AsyncSqsClientSuite extends S3ConnectorTestBase{
       .build
     val paths = new ArrayBuffer[String]()
     setMockReceiveMassageResponse(mockAsyncClient, msg, 1)
-    asyncClient.consume((data: FileMetadata[String]) => paths.append(data.filePath)).get
+    asyncClient.consume((data: FileMetadata[String]) => { paths.append(data.filePath); true }).get
     paths shouldBe Seq("s3://testbucket/root/../other/x.csv")
     S3ConnectorFileValidator.isUnder(paths.head, "s3://testbucket/root/") shouldBe false
   }
@@ -379,7 +380,7 @@ class AsyncSqsClientSuite extends S3ConnectorTestBase{
   test("AsyncSqsClientImpl keeps a past eventTime") {
     val timestamps = new ArrayBuffer[Long]()
     setMockReceiveMassageResponse(mockAsyncClient, objectCreatedMsg, 1)
-    asyncClient.consume((data: FileMetadata[String]) => timestamps.append(data.timestampMs)).get
+    asyncClient.consume((data: FileMetadata[String]) => { timestamps.append(data.timestampMs); true }).get
     timestamps shouldBe Seq(1676415211748L)
   }
 
@@ -393,6 +394,7 @@ class AsyncSqsClientSuite extends S3ConnectorTestBase{
     val ret = asyncClient.consume(
       (data: FileMetadata[String]) => {
         pathList.append(data.filePath)
+        true
       }
     ).get
 
@@ -418,6 +420,7 @@ class AsyncSqsClientSuite extends S3ConnectorTestBase{
     val ret = asyncClient.consume(
       (data: FileMetadata[String]) => {
         pathList.append(data.filePath)
+        true
       }
     ).get
 
@@ -441,6 +444,7 @@ class AsyncSqsClientSuite extends S3ConnectorTestBase{
     val ret = asyncClient.consume(
       (data: FileMetadata[String]) => {
         pathList.append(data.filePath)
+        true
       }
     ).get
     ret.size shouldBe 1
@@ -460,6 +464,7 @@ class AsyncSqsClientSuite extends S3ConnectorTestBase{
     val ret = asyncClient.consume(
       (data: FileMetadata[String]) => {
         pathList.append(data.filePath)
+        true
       }
     ).get
     ret.size shouldBe 1
@@ -481,7 +486,7 @@ class AsyncSqsClientSuite extends S3ConnectorTestBase{
     val ret = asyncClient.consume(
       (data: FileMetadata[String]) => {
         throw new RuntimeException("exception in consumer")
-        pathList.append(data.filePath)
+        true // unreachable — satisfies return type
       }
     ).get
 
@@ -601,6 +606,7 @@ class AsyncSqsClientSuite extends S3ConnectorTestBase{
       Some((data: FileMetadata[String]) => {
         logInfo(s"consumer data: ${data}")
         data.messageId.map(fetchThreadAsyncClient.handleProcessedMessage)
+        true
       })
     )
 
@@ -635,6 +641,7 @@ class AsyncSqsClientSuite extends S3ConnectorTestBase{
       Some((data: FileMetadata[String]) => {
         logInfo(s"consumer data: ${data}")
         data.messageId.map(fetchThreadAsyncClient.handleProcessedMessage)
+        true
       })
     )
 
@@ -662,6 +669,7 @@ class AsyncSqsClientSuite extends S3ConnectorTestBase{
       sourceOptions,
       Some((data: FileMetadata[String]) => {
         logInfo(s"consumer data: ${data}")
+        true
       })
     )
 
@@ -693,6 +701,7 @@ class AsyncSqsClientSuite extends S3ConnectorTestBase{
         if(count.sum() > SUCCESS_CONSUME_CNT) {
           throw new RuntimeException("runtime exception in consumer")
         }
+        true
       })
     )
 
