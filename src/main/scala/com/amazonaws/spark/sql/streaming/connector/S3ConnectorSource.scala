@@ -16,12 +16,11 @@
  */
 package com.amazonaws.spark.sql.streaming.connector
 
-
 import scala.util.{Failure, Success, Try}
 import scala.util.control.NonFatal
 
 import com.amazonaws.spark.sql.streaming.connector.S3ConnectorSource.REPROCESS_LOCK_FILE
-import com.amazonaws.spark.sql.streaming.connector.S3ConnectorSourceOptions.SQS_QUEUE
+import com.amazonaws.spark.sql.streaming.connector.S3ConnectorSourceOptions.{FILES_PER_TASK, MIN_READ_TASKS, READ_WITHOUT_LISTING, SQS_QUEUE}
 import com.amazonaws.spark.sql.streaming.connector.Utils.reportTimeTaken
 import com.amazonaws.spark.sql.streaming.connector.client.{AsyncQueueClient, AsyncSqsClientBuilder}
 import com.amazonaws.spark.sql.streaming.connector.metadataLog.{RocksDBS3SourceLog, S3MetadataLog}
@@ -32,6 +31,7 @@ import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.execution.datasources.{DataSource, LogicalRelation}
 import org.apache.spark.sql.execution.streaming._
 import com.amazonaws.spark.sql.streaming.connector.SparkCompat.{FileEntry, FileStreamSourceOffset}
+import org.apache.spark.sql.sources.BaseRelation
 import org.apache.spark.sql.streaming.connector.s3.S3SparkUtils
 import org.apache.spark.sql.types.StructType
 
@@ -65,6 +65,21 @@ class S3ConnectorSource[T](sparkSession: SparkSession,
   }
 
   private val fileValidator = new S3ConnectorFileValidator(sourceOptions, fileCache, metadataLog)
+
+  private def confValue(key: String): Option[String] =
+    options.get(key).orElse(sparkSession.sparkContext.getConf.getOption(key))
+
+  private val readWithoutListing: Boolean =
+    confValue(READ_WITHOUT_LISTING).forall(_.toBoolean) &&
+      S3ConnectorTextRelation.supports(sourceOptions.fileFormat, userSchema.getOrElse(StructType(Nil)),
+        partitionColumns, options)
+
+  private val filesPerTask: Int = confValue(FILES_PER_TASK).map(_.toInt).getOrElse(256)
+
+  private val minReadTasks: Int = math.max(1,
+    confValue(MIN_READ_TASKS).map(_.toInt).getOrElse(sparkSession.sparkContext.defaultParallelism))
+
+  logInfo(s"getBatch reads files ${if (readWithoutListing) "without" else "with"} listing")
 
   private val queueClient: AsyncQueueClient[T] = sourceOptions.queueType match {
     case SQS_QUEUE =>
@@ -173,17 +188,29 @@ class S3ConnectorSource[T](sparkSession: SparkSession,
     logInfo(s"getBatch processing ${files.length} files from ${startOffset + 1}:$endOffset")
     logTrace(s"Files are:\n\t" + files.mkString("\n\t"))
 
-    val newDataSource =
-      DataSource(
-        sparkSession,
-        paths = files.map(f => S3ConnectorSource.toDataSourcePath(f.path)),
-        userSpecifiedSchema = Some(schema),
-        partitionColumns = partitionColumns,
-        className = sourceOptions.fileFormat,
-        options = options)
+    val relation: BaseRelation =
+      if (readWithoutListing) {
+        val paths = files.map(f => S3ConnectorSource.toReadPath(f.path))
+        new S3ConnectorTextRelation(
+          sparkSession.sqlContext,
+          paths,
+          schema,
+          sparkSession.sessionState.newHadoopConfWithOptions(options),
+          filesPerTask,
+          sparkSession.sessionState.conf.ignoreMissingFiles,
+          minReadTasks)
+      } else {
+        S3SparkUtils.resolveRelationNoFileCheck(
+          DataSource(
+            sparkSession,
+            paths = files.map(f => S3ConnectorSource.toDataSourcePath(f.path)),
+            userSpecifiedSchema = Some(schema),
+            partitionColumns = partitionColumns,
+            className = sourceOptions.fileFormat,
+            options = options))
+      }
 
-    S3SparkUtils.ofRows(sparkSession, LogicalRelation(
-      S3SparkUtils.resolveRelationNoFileCheck(newDataSource), isStreaming = true))
+    S3SparkUtils.ofRows(sparkSession, LogicalRelation(relation, isStreaming = true))
   }
 
   /*
@@ -301,6 +328,11 @@ object S3ConnectorSource {
   // The path is the URL-decoded S3 key, so it can hold characters that are not legal in a URI
   // (space, '%', ...). Path(String) quotes them; new URI(path) threw URISyntaxException.
   // Glob characters are escaped so a key such as "a[1].csv" or "a*b.csv" is read as that one object.
+  // The direct reader opens the key as it is, so no glob escaping. The path is the URL-decoded S3 key: Path(String)
+  // quotes what is not legal in a URI (space, '%', ...), where new URI(path) threw for a space and decoded a literal
+  // "%20" into a different key.
+  private[connector] def toReadPath(path: String): String = new Path(path).toString
+
   private[connector] def toDataSourcePath(path: String): String =
     new Path(path.flatMap(c => if (GlobChars.indexOf(c) >= 0) "\\" + c else c.toString)).toString
 }
