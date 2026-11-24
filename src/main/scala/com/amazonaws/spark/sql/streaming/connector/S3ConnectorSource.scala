@@ -70,8 +70,7 @@ class S3ConnectorSource[T](sparkSession: SparkSession,
 
   // Buckets and prefixes that another service already logs: their notifications are dropped and the files not read.
   private val exclusions: PathExclusions = PathExclusions.parse(confValue(EXCLUDE_PATH_PREFIXES))
-  private val excludedNotifications = new java.util.concurrent.atomic.AtomicLong(0L)
-  private var excludedNotificationsLogged = 0L
+  private val exclusionCounters = new ExclusionCounters(exclusions)
   if (!exclusions.isEmpty) logInfo(s"Files of these buckets and prefixes are not read: $exclusions")
 
   private val fileValidator = new S3ConnectorFileValidator(sourceOptions, fileCache, metadataLog, exclusions)
@@ -177,7 +176,8 @@ class S3ConnectorSource[T](sparkSession: SparkSession,
             logDebug(s"SQS message consumer drop message, reason: ${validateResult}: ${msg}")
             if (validateResult == FileValidResults.PathExcluded) {
               // Dropped on purpose (another service logs it): delete it even if the messages of a consumer error are kept.
-              excludedNotifications.incrementAndGet()
+              // Counted for the entry that excluded it; the notification itself is only logged at DEBUG above (millions a day).
+              exclusions.entryOf(msg.filePath).foreach(exclusionCounters.count)
               msg.messageId.map(sqsClient.deleteMessage(_))
             } else {
               msg.messageId.map(sqsClient.deleteInvalidMessageIfNecessary(_))
@@ -251,9 +251,10 @@ class S3ConnectorSource[T](sparkSession: SparkSession,
 
     val plannedFiles = getMetadataLogByRange(startOffset + 1, endOffset) // startOffset is exclusive
     // A batch planned before the exclusion existed (or replayed after a restart) can hold files of an excluded prefix.
-    val files = if (exclusions.isEmpty) plannedFiles else plannedFiles.filterNot(f => exclusions.isExcluded(f.path))
-    if (files.length != plannedFiles.length) {
-      logWarning(s"getBatch skips ${plannedFiles.length - files.length} files of excluded buckets or prefixes ($exclusions)")
+    val (files, skippedByEntry) = exclusions.split(plannedFiles)(_.path)
+    if (skippedByEntry.nonEmpty) {
+      logWarning(s"getBatch skips ${skippedByEntry.values.sum} files of excluded buckets or prefixes " +
+        s"(${ExclusionCounters.format(skippedByEntry)})")
     }
 
     logInfo(s"getBatch processing ${files.length} files from ${startOffset + 1}:$endOffset")
@@ -416,11 +417,9 @@ class S3ConnectorSource[T](sparkSession: SparkSession,
 
   // The executors count the files they parked in an accumulator, the driver reads it when a batch is committed.
   private def logParkedFiles(): Unit = {
-    val excluded = excludedNotifications.get()
-    if (excluded > excludedNotificationsLogged) {
-      logWarning(s"s3conn dropped ${excluded - excludedNotificationsLogged} notifications of excluded buckets or " +
-        s"prefixes ($exclusions); $excluded since the query started")
-      excludedNotificationsLogged = excluded
+    exclusionCounters.takeReport().foreach { report =>
+      logWarning(s"s3conn dropped ${report.periodTotal} notifications of excluded buckets or prefixes " +
+        s"(${ExclusionCounters.format(report.period)}); ${report.totalSinceStart} since the query started")
     }
     parkedFileCounter.foreach { counter =>
       val total = counter.sum

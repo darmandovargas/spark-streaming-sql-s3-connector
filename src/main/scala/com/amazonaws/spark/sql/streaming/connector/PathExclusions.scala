@@ -37,13 +37,55 @@ final case class PathExclusions(byBucket: Map[String, Seq[String]]) {
     }
   }
 
-  override def toString: String =
-    byBucket.toSeq.sortBy(_._1).flatMap { case (b, ps) => ps.sorted.map(p => s"$b/$p") }.mkString(",")
+  /**
+   * The entry that excludes the path, as it is written in the option: `bucket`, or `bucket/prefix`. When several entries
+   * match (a prefix inside another one) the longest prefix is the one that counts, so the count of each entry is exact.
+   */
+  def entryOf(path: String): Option[String] = {
+    if (byBucket.isEmpty) {
+      None
+    } else {
+      val (bucket, key) = UnreadableFileHandler.splitPath(path)
+      byBucket.get(bucket).flatMap(_.filter(key.startsWith).sortBy(p => -p.length).headOption)
+        .map(PathExclusions.entry(bucket, _))
+    }
+  }
+
+  /** Every entry, sorted: the list that the counters of the exclusions are bounded by. */
+  def entries: Seq[String] =
+    byBucket.toSeq.sortBy(_._1).flatMap { case (b, ps) => ps.sorted.map(PathExclusions.entry(b, _)) }
+
+  /**
+   * Splits the items (the files of a batch that was planned before, or replayed after a restart) into the ones to read and
+   * how many were left out for each entry.
+   */
+  def split[A](items: Seq[A])(path: A => String): (Seq[A], Map[String, Long]) = {
+    if (byBucket.isEmpty) {
+      (items, Map.empty)
+    } else {
+      val skipped = scala.collection.mutable.Map.empty[String, Long]
+      val kept = items.filter { item =>
+        entryOf(path(item)) match {
+          case Some(entry) =>
+            skipped(entry) = skipped.getOrElse(entry, 0L) + 1L
+            false
+          case None => true
+        }
+      }
+      (kept, skipped.toMap)
+    }
+  }
+
+  override def toString: String = entries.mkString(",")
 }
 
 object PathExclusions {
 
   val empty: PathExclusions = PathExclusions(Map.empty)
+
+  /** `bucket`, or `bucket/prefix`: the way an entry is written in the option and in the logs. */
+  private[connector] def entry(bucket: String, prefix: String): String =
+    if (prefix.isEmpty) bucket else s"$bucket/$prefix"
 
   /**
    * Parses a comma separated list. Each entry is `bucket` (the whole bucket), or `bucket/prefix`, with an optional
