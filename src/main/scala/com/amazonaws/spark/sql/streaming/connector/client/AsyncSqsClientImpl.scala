@@ -28,7 +28,7 @@ import scala.util.{Failure, Try}
 import scala.util.control.Breaks.{break, breakable}
 import scala.util.control.NonFatal
 
-import com.amazonaws.spark.sql.streaming.connector.{FileMetadata, S3ConnectorSourceOptions}
+import com.amazonaws.spark.sql.streaming.connector.{FileMetadata, S3ConnectorSourceOptions, UnreadableFileHandler}
 import com.amazonaws.spark.sql.streaming.connector.Utils.{convertTimestampToMills, reportTimeTaken, shutdownAndAwaitTermination}
 import com.amazonaws.spark.sql.streaming.connector.client.AsyncQueueConsumerResults.AsyncQueueConsumerResult
 import com.amazonaws.spark.sql.streaming.connector.client.AsyncSqsClientImpl.{MAX_EVENT_TIME_SKEW_MS, MAX_SQS_BATCH_SIZE}
@@ -363,7 +363,19 @@ class AsyncSqsClientImpl[T] (client: SqsAsyncClient,
 
       if (eventName.contains("ObjectCreated")) {
         val timestamp = (messageJson \ "Records" \ "eventTime").extract[Array[String]].head
-        val eventTimeMills = convertTimestampToMills(timestamp)
+        // A notification parked by the connector (a file that was unreadable) comes back, possibly days later, through
+        // the redrive of the parking queue. It is read as new: its time is now, so it is not expired by maxFileAge.
+        val parked = (messageJson \ UnreadableFileHandler.MarkerField \ "parked").extractOpt[Boolean].getOrElse(false)
+        // When it was parked: a copy of the notification that is planned after that time is a duplicate. Without a
+        // readable time the notification is always read.
+        val parkedAtMs: Option[Long] =
+          if (parked) {
+            Some((messageJson \ UnreadableFileHandler.MarkerField \ "parkedAt").extractOpt[String]
+              .flatMap(t => Try(convertTimestampToMills(t)).toOption).getOrElse(Long.MaxValue))
+          } else {
+            None
+          }
+        val eventTimeMills = if (parked) System.currentTimeMillis() else convertTimestampToMills(timestamp)
         val now = System.currentTimeMillis()
         val timestampMills = if (eventTimeMills > now + MAX_EVENT_TIME_SKEW_MS) {
           logWarning(s"SQS message ${message.messageId} has eventTime ${timestamp} in the future, using now")
@@ -382,7 +394,7 @@ class AsyncSqsClientImpl[T] (client: SqsAsyncClient,
         val eTag = (objectJson \ "eTag").extractOpt[Array[String]].flatMap(_.headOption)
 
         Some(FileMetadata(URLDecoder.decode(path, StandardCharsets.UTF_8.name()),
-          timestampMills, Some(messageReceiptHandle.asInstanceOf[T]), sizeBytes, eTag))
+          timestampMills, Some(messageReceiptHandle.asInstanceOf[T]), sizeBytes, eTag, parkedAtMs))
       }
       else {
         logDebug(s"Discarded event ${eventName}")

@@ -39,6 +39,12 @@ class S3ConnectorSourceReadPathSuite extends S3ConnectorTestBase {
     }
   }
 
+  test("the parking handler gets the bucket and the key back from the read path") {
+    keys.foreach { key =>
+      UnreadableFileHandler.splitPath(S3ConnectorSource.toReadPath(s"s3://my-bucket/$key")) shouldBe (("my-bucket", key))
+    }
+  }
+
   test("the read path of the direct reader does not escape glob characters, the listing path does") {
     S3ConnectorSource.toReadPath("s3://b/a[1]*.gz") shouldBe "s3://b/a[1]*.gz"
     S3ConnectorSource.toDataSourcePath("s3://b/a[1]*.gz") shouldBe "s3://b/a\\[1\\]\\*.gz"

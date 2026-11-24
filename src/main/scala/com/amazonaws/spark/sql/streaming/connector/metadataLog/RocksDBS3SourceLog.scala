@@ -498,9 +498,13 @@ class RocksDBS3SourceLog extends S3MetadataLog with Logging {
             rocksDB.remove(encoder.encodeKey(rowBatchId))
 
             fileEntries.foreach { entry =>
-              val fileKey = dataToKeyRow(KEY_FILE_NAME_TYPE, entry.path, keyProj)
-
-              rocksDB.remove(encoder.encodeKey(fileKey))
+              val fileKey = encoder.encodeKey(dataToKeyRow(KEY_FILE_NAME_TYPE, entry.path, keyProj))
+              // A file that was planned again (a parked file that came back through the redrive) has a newer time in its
+              // key, written by the later batch: the key belongs to that batch and stays until it expires.
+              val current = Option(rocksDB.get(fileKey)).map(v => encoder.decodeValue(v).getLong(1))
+              if (current.forall(_ == entry.timestamp)) {
+                rocksDB.remove(fileKey)
+              }
             }
             counter += 1
             logInfo(s"cleanLogTask removes logs for batchId ${batchId}")

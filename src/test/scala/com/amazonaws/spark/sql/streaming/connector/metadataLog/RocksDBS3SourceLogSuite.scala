@@ -85,6 +85,32 @@ class RocksDBS3SourceLogSuite extends S3ConnectorTestBase with SharedSparkSessio
     }
   }
 
+  test("an expired batch does not remove the key of a file that a later batch planned again") {
+    withTestTempDir { tempDir =>
+      initTestS3SourceLog(tempDir)
+
+      // batch 0 planned both files; "/p/a" was parked and came back in batch 1 with a newer time
+      testS3SourceLog.add(0, Array(FileEntry("/p/a", 1000, 0), FileEntry("/p/old", 1000, 0)), Some(1000L)) shouldBe true
+      testS3SourceLog.add(1, Array(FileEntry("/p/a", 50000, 1), FileEntry("/p/b", 50000, 1)), Some(50000L)) shouldBe true
+      testS3SourceLog.getFile("/p/a") shouldBe Some(50000L)
+
+      // the clock of the cache moves on: batch 0 is older than maxFileAge (1000 ms), batch 1 is not
+      fileCache.add("/p/latest", QueueMessageDesc[String](41000, isProcessed = true, None))
+      fileCache.purge()
+      fileCache.lastPurgeTimestamp shouldBe 40000L
+
+      // adding a batch cleans the expired ones first
+      testS3SourceLog.add(2, Array(FileEntry("/p/c", 45000, 2)), Some(45000L)) shouldBe true
+
+      testS3SourceLog.get(0) shouldBe None
+      testS3SourceLog.getFile("/p/old") shouldBe None
+      // the key written by batch 1 stays, so a duplicate parked copy is still recognised
+      testS3SourceLog.getFile("/p/a") shouldBe Some(50000L)
+      testS3SourceLog.getFile("/p/b") shouldBe Some(50000L)
+      testS3SourceLog.isNewFile("/p/a", fileCache.lastPurgeTimestamp) shouldBe false
+    }
+  }
+
   test("add S3 Source logs successfully") {
     withTestTempDir { tempDir =>
       initTestS3SourceLog(tempDir)
