@@ -70,6 +70,14 @@ object S3ConnectorSourceOptions {
   val PARTITION_COLUMNS: String = PREFIX + "partitionColumns"
   val READ_WITHOUT_LISTING: String = PREFIX + "readWithoutListing"
   val SKIP_HEAD_WITH_EVENT_SIZE: String = PREFIX + "skipHeadWithEventSize"
+  // URL of the SQS queue where the notification of a file that cannot be read (403 / AccessDenied) is parked.
+  // Off (no queue) by default: an unreadable file fails the batch, as before.
+  val PARKING_QUEUE_URL: String = PREFIX + "parkingQueueUrl"
+  // What to do with a file that answers 403 / AccessDenied: fail (the batch fails, the default), park (skip the file
+  // and send its notification to the parking queue) or skip (skip the file, nothing is kept).
+  val UNREADABLE_FILE_ACTION: String = PREFIX + "unreadableFileAction"
+  // Comma separated buckets or bucket/prefix entries whose files are never read (another service already logs them).
+  val EXCLUDE_PATH_PREFIXES: String = PREFIX + "excludePathPrefixes"
   val FILES_PER_TASK: String = PREFIX + "filesPerTask"
   val MIN_READ_TASKS: String = PREFIX + "minReadTasks"
   val READ_CONCURRENCY: String = PREFIX + "readConcurrency"

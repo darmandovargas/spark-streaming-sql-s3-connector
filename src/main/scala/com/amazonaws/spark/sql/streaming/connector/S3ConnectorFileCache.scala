@@ -76,6 +76,25 @@ class S3ConnectorFileCache[T](maxFileAgeMs: Long) extends Logging {
     ret
   }
 
+  /**
+   * Adds a file that was parked because it could not be read (its notification came back through the parking queue).
+   * The file is in the cache as processed (it was planned in an earlier batch), so a plain addIfAbsent would drop it:
+   * a processed entry from before the file was parked is replaced, a pending one, or one planned after the file was
+   * parked (another copy of the notification got there first), is kept. The check is made again here, inside the
+   * atomic update, because two copies can pass the validator before either of them is inserted. Returns the entry
+   * that stays in the cache.
+   */
+  def addParkedFile(path: String, fileStatus: QueueMessageDesc[T], parkedAtMs: Long): QueueMessageDesc[T] = {
+    val ret = fileMap.compute(path,
+      (_, old) => if (old == null || (old.isProcessed && old.timestampMs < parkedAtMs)) fileStatus else old)
+    setAtomicTimestamp(_latestTimestamp, fileStatus.timestampMs)
+
+    ret
+  }
+
+  /** Time of the entry of the file (the time of its notification, or of its redrive for a parked file), if cached. */
+  def timestampOf(path: String): Option[Long] = Option(fileMap.get(path)).map(_.timestampMs)
+
   def isNewFile(path: String): FileCacheNewFileResult = {
     val fileMsg = fileMap.get(path)
     val isNew = if (fileMsg == null) FileCacheNewFileResults.Ok
