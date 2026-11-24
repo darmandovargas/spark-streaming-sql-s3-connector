@@ -78,6 +78,9 @@ object S3ConnectorSourceOptions {
   val UNREADABLE_FILE_ACTION: String = PREFIX + "unreadableFileAction"
   // Comma separated buckets or bucket/prefix entries whose files are never read (another service already logs them).
   val EXCLUDE_PATH_PREFIXES: String = PREFIX + "excludePathPrefixes"
+  // true (the default): one short line at every commit with the count of each exclusion and the total since the start, and
+  // one line when a replayed batch leaves files out; false: none of those lines (nothing else changes).
+  val LOG_EXCLUDED_COUNTS: String = PREFIX + "logExcludedCounts"
   val FILES_PER_TASK: String = PREFIX + "filesPerTask"
   val MIN_READ_TASKS: String = PREFIX + "minReadTasks"
   val READ_CONCURRENCY: String = PREFIX + "readConcurrency"
