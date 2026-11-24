@@ -46,7 +46,8 @@ class S3ConnectorTextRelation(
     ignoreMissingFiles: Boolean,
     minReadTasks: Int = 1,
     readConcurrency: Int = 1,
-    maxBufferedFileBytes: Long = S3ConnectorTextRelation.DefaultMaxBufferedFileBytes)
+    maxBufferedFileBytes: Long = S3ConnectorTextRelation.DefaultMaxBufferedFileBytes,
+    unreadableFiles: Option[UnreadableFileHandler] = None)
   extends BaseRelation with TableScan with Serializable {
 
   override def buildScan(): RDD[Row] = {
@@ -56,6 +57,7 @@ class S3ConnectorTextRelation(
     val ignoreMissing = ignoreMissingFiles
     val concurrency = readConcurrency
     val maxBuffered = maxBufferedFileBytes
+    val unreadable = unreadableFiles
     val numTasks = S3ConnectorTextRelation.numReadTasks(paths.length, filesPerTask, minReadTasks)
 
     sc.parallelize(paths, numTasks).mapPartitions { pathIter =>
@@ -65,10 +67,11 @@ class S3ConnectorTextRelation(
       if (concurrency <= 1) {
         pathIter.flatMap { target =>
           val (p, known) = S3ConnectorTextRelation.parseTarget(target)
-          S3ConnectorTextRelation.readLines(new Path(p), conf, codecs, ignoreMissing, known)
+          S3ConnectorTextRelation.readLines(new Path(p), conf, codecs, ignoreMissing, known, unreadable)
         }
       } else {
-        S3ConnectorTextRelation.readConcurrently(pathIter, conf, codecs, ignoreMissing, concurrency, maxBuffered)
+        S3ConnectorTextRelation.readConcurrently(
+          pathIter, conf, codecs, ignoreMissing, concurrency, maxBuffered, unreadable)
       }
     }
   }
@@ -165,21 +168,40 @@ object S3ConnectorTextRelation {
       !options.keys.exists(k => UnsupportedOptions.contains(k.toLowerCase))
   }
 
+  // With an unreadable file handler (spark.s3conn.parkingQueueUrl) a file that answers 403 / AccessDenied, when it is
+  // opened or at the first read, is skipped and its notification is parked; nothing of it has been returned yet.
   private[connector] def readLines(
       path: Path,
       conf: Configuration,
       codecs: CompressionCodecFactory,
       ignoreMissing: Boolean,
-      known: Option[(Long, String)] = None): Iterator[Row] = {
+      known: Option[(Long, String)] = None,
+      unreadable: Option[UnreadableFileHandler] = None): Iterator[Row] = {
     val fs = path.getFileSystem(conf)
     val raw: InputStream =
       try {
         openKnown(fs, path, known)
       } catch {
         case _: FileNotFoundException if ignoreMissing => return Iterator.empty
+        case e: Exception if unreadable.isDefined && UnreadableFileHandler.isAccessDenied(e) =>
+          unreadable.get.park(path.toString, known, e)
+          return Iterator.empty
       }
     val codec = codecs.getCodec(path)
-    val in = if (codec == null) raw else codec.createInputStream(raw)
+    // A compressed file reads its header here, so a 403 at the first read shows up in this call; raw is not closed by
+    // the task completion listener yet.
+    val in =
+      try {
+        if (codec == null) raw else codec.createInputStream(raw)
+      } catch {
+        case e: Exception if unreadable.isDefined && UnreadableFileHandler.isAccessDenied(e) =>
+          try raw.close() catch { case _: Throwable => }
+          unreadable.get.park(path.toString, known, e)
+          return Iterator.empty
+        case t: Throwable =>
+          try raw.close() catch { case _: Throwable => }
+          throw t
+      }
     val reader = new LineReader(in, conf)
     val text = new Text()
     var closed = false
@@ -191,7 +213,8 @@ object S3ConnectorTextRelation {
 
     Option(TaskContext.get()).foreach(_.addTaskCompletionListener[Unit](_ => close()))
 
-    new Iterator[Row] {
+    class LineIterator extends Iterator[Row] {
+      // The first read happens here: with a known size S3A opens the object lazily, so a 403 shows up now.
       private var pending: Row = advance()
 
       private def advance(): Row = {
@@ -213,6 +236,15 @@ object S3ConnectorTextRelation {
         row
       }
     }
+
+    try {
+      new LineIterator
+    } catch {
+      case e: Exception if unreadable.isDefined && UnreadableFileHandler.isAccessDenied(e) =>
+        try close() catch { case _: Throwable => }
+        unreadable.get.park(path.toString, known, e)
+        Iterator.empty
+    }
   }
 
   // Reads up to `concurrency` files at once inside one task and hands the rows back in submission order,
@@ -224,8 +256,10 @@ object S3ConnectorTextRelation {
       codecs: CompressionCodecFactory,
       ignoreMissing: Boolean,
       concurrency: Int,
-      maxBuffered: Long): ConcurrentFileReader =
-    new ConcurrentFileReader(pathIter, conf, codecs, ignoreMissing, math.max(1, concurrency), math.max(1L, maxBuffered))
+      maxBuffered: Long,
+      unreadable: Option[UnreadableFileHandler] = None): ConcurrentFileReader =
+    new ConcurrentFileReader(
+      pathIter, conf, codecs, ignoreMissing, math.max(1, concurrency), math.max(1L, maxBuffered), unreadable)
 
   private val readerThreadIds = new AtomicInteger(0)
 
@@ -238,7 +272,8 @@ object S3ConnectorTextRelation {
       codecs: CompressionCodecFactory,
       ignoreMissing: Boolean,
       concurrency: Int,
-      maxBuffered: Long) extends Iterator[Row] with AutoCloseable {
+      maxBuffered: Long,
+      unreadable: Option[UnreadableFileHandler] = None) extends Iterator[Row] with AutoCloseable {
 
     @volatile private var closed = false
     private val permits = new Semaphore(concurrency)
@@ -274,6 +309,18 @@ object S3ConnectorTextRelation {
     private def fetch(target: String): Fetched = {
       val (p, known) = parseTarget(target)
       val path = new Path(p)
+      try {
+        fetchFile(path, known)
+      } catch {
+        // Nothing of the file has been handed over yet (it is buffered here), so skipping it is safe. A reader that
+        // is already closed has no consumer left: do not park anything for it.
+        case e: Exception if unreadable.isDefined && !closed && UnreadableFileHandler.isAccessDenied(e) =>
+          unreadable.get.park(path.toString, known, e)
+          Fetched(path, null, null)
+      }
+    }
+
+    private def fetchFile(path: Path, known: Option[(Long, String)]): Fetched = {
       val fs = path.getFileSystem(conf)
       val in: InputStream =
         try {

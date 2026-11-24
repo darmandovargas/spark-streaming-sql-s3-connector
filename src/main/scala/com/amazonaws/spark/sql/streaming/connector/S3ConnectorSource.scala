@@ -22,7 +22,7 @@ import scala.util.{Failure, Success, Try}
 import scala.util.control.NonFatal
 
 import com.amazonaws.spark.sql.streaming.connector.S3ConnectorSource.REPROCESS_LOCK_FILE
-import com.amazonaws.spark.sql.streaming.connector.S3ConnectorSourceOptions.{FILES_PER_TASK, MAX_BUFFERED_FILE_BYTES, MIN_READ_TASKS, READ_CONCURRENCY, READ_WITHOUT_LISTING, SKIP_HEAD_WITH_EVENT_SIZE, SQS_QUEUE}
+import com.amazonaws.spark.sql.streaming.connector.S3ConnectorSourceOptions.{FILES_PER_TASK, MAX_BUFFERED_FILE_BYTES, EXCLUDE_PATH_PREFIXES, MIN_READ_TASKS, PARKING_QUEUE_URL, READ_CONCURRENCY, READ_WITHOUT_LISTING, SKIP_HEAD_WITH_EVENT_SIZE, SQS_QUEUE}
 import com.amazonaws.spark.sql.streaming.connector.Utils.reportTimeTaken
 import com.amazonaws.spark.sql.streaming.connector.client.{AsyncQueueClient, AsyncSqsClientBuilder}
 import com.amazonaws.spark.sql.streaming.connector.metadataLog.{RocksDBS3SourceLog, S3MetadataLog}
@@ -36,6 +36,7 @@ import org.apache.spark.sql.execution.streaming.FileStreamSource._
 import org.apache.spark.sql.sources.BaseRelation
 import org.apache.spark.sql.streaming.connector.s3.S3SparkUtils
 import org.apache.spark.sql.types.StructType
+import org.apache.spark.util.LongAccumulator
 
 class S3ConnectorSource[T](sparkSession: SparkSession,
                         metadataPath: String,
@@ -66,10 +67,16 @@ class S3ConnectorSource[T](sparkSession: SparkSession,
     case None => Seq.empty
   }
 
-  private val fileValidator = new S3ConnectorFileValidator(sourceOptions, fileCache, metadataLog)
-
   private def confValue(key: String): Option[String] =
     options.get(key).orElse(sparkSession.sparkContext.getConf.getOption(key))
+
+  // Buckets and prefixes that another service already logs: their notifications are dropped and the files not read.
+  private val exclusions: PathExclusions = PathExclusions.parse(confValue(EXCLUDE_PATH_PREFIXES))
+  private val excludedNotifications = new java.util.concurrent.atomic.AtomicLong(0L)
+  private var excludedNotificationsLogged = 0L
+  if (!exclusions.isEmpty) logInfo(s"Files of these buckets and prefixes are not read: $exclusions")
+
+  private val fileValidator = new S3ConnectorFileValidator(sourceOptions, fileCache, metadataLog, exclusions)
 
   private val readWithoutListing: Boolean =
     confValue(READ_WITHOUT_LISTING).forall(_.toBoolean) &&
@@ -98,6 +105,22 @@ class S3ConnectorSource[T](sparkSession: SparkSession,
   logInfo(s"getBatch reads files ${if (readWithoutListing) "without" else "with"} listing, " +
     s"readConcurrency=$readConcurrency maxBufferedFileBytes=$maxBufferedFileBytes")
 
+  // Parking queue for the files that cannot be read (403 / AccessDenied). Off unless the option is set: then an
+  // unreadable file fails the batch, as before. The notification of a parked file is sent to the queue from the
+  // executor that found it, before the task goes on, so a failed send fails the batch instead of losing the file.
+  private val parkingQueueUrl: Option[String] = confValue(PARKING_QUEUE_URL).map(_.trim).filter(_.nonEmpty)
+  parkingQueueUrl.foreach { _ =>
+    require(readWithoutListing,
+      s"$PARKING_QUEUE_URL needs the text format read without listing (spark.s3conn.readWithoutListing=true)")
+  }
+  private val parkedFileCounter: Option[LongAccumulator] =
+    parkingQueueUrl.map(_ => sparkSession.sparkContext.longAccumulator("s3conn.parkedUnreadableFiles"))
+  private val unreadableFileHandler: Option[UnreadableFileHandler] =
+    for (url <- parkingQueueUrl; counter <- parkedFileCounter)
+      yield new UnreadableFileHandler(ParkingSpec(url, sourceOptions.queueRegion), counter)
+  private var parkedFilesLogged = 0L
+  parkingQueueUrl.foreach(url => logInfo(s"Files that cannot be read (403) are parked in $url"))
+
   private val queueClient: AsyncQueueClient[T] = sourceOptions.queueType match {
     case SQS_QUEUE =>
       var sqsClient: AsyncQueueClient[T] = null
@@ -106,10 +129,19 @@ class S3ConnectorSource[T](sparkSession: SparkSession,
       .sourceOptions(sourceOptions)
       .consumer(
         (msg: FileMetadata[T]) => {
-          val validateResult = fileValidator.isValidNewFile(msg.filePath, msg.timestampMs)
+          // A notification that comes back from the parking queue is read again even if the file was planned before.
+          val validateResult =
+            msg.parkedAtMs match {
+              case Some(parkedAt) => fileValidator.isValidParkedFile(msg.filePath, parkedAt)
+              case None => fileValidator.isValidNewFile(msg.filePath, msg.timestampMs)
+            }
           if (validateResult == FileValidResults.Ok) {
             val msgDesc = QueueMessageDesc[T](msg.timestampMs, isProcessed = false, msg.messageId, msg.sizeBytes, msg.eTag)
-            val result = fileCache.addIfAbsent(msg.filePath, msgDesc)
+            val result =
+              msg.parkedAtMs match {
+                case Some(parkedAt) => fileCache.addParkedFile(msg.filePath, msgDesc, parkedAt)
+                case None => fileCache.addIfAbsent(msg.filePath, msgDesc)
+              }
             if (result != msgDesc) {
               // isValidNewFile and addIfAbsent are not atomic: a concurrent thread inserted the same
               // path in the window between the two calls. Resolve based on the existing entry state.
@@ -132,7 +164,13 @@ class S3ConnectorSource[T](sparkSession: SparkSession,
             false
           } else {
             logDebug(s"SQS message consumer drop message, reason: ${validateResult}: ${msg}")
-            msg.messageId.map(sqsClient.deleteInvalidMessageIfNecessary(_))
+            if (validateResult == FileValidResults.PathExcluded) {
+              // Dropped on purpose (another service logs it): delete it even if the messages of a consumer error are kept.
+              excludedNotifications.incrementAndGet()
+              msg.messageId.map(sqsClient.deleteMessage(_))
+            } else {
+              msg.messageId.map(sqsClient.deleteInvalidMessageIfNecessary(_))
+            }
             false
           }
         }
@@ -200,7 +238,12 @@ class S3ConnectorSource[T](sparkSession: SparkSession,
 
     assert(startOffset <= endOffset)
 
-    val files = getMetadataLogByRange(startOffset + 1, endOffset) // startOffset is exclusive
+    val plannedFiles = getMetadataLogByRange(startOffset + 1, endOffset) // startOffset is exclusive
+    // A batch planned before the exclusion existed (or replayed after a restart) can hold files of an excluded prefix.
+    val files = if (exclusions.isEmpty) plannedFiles else plannedFiles.filterNot(f => exclusions.isExcluded(f.path))
+    if (files.length != plannedFiles.length) {
+      logWarning(s"getBatch skips ${plannedFiles.length - files.length} files of excluded buckets or prefixes ($exclusions)")
+    }
 
     logInfo(s"getBatch processing ${files.length} files from ${startOffset + 1}:$endOffset")
     logTrace(s"Files are:\n\t" + files.mkString("\n\t"))
@@ -226,7 +269,8 @@ class S3ConnectorSource[T](sparkSession: SparkSession,
           sparkSession.sessionState.conf.ignoreMissingFiles,
           minReadTasks,
           readConcurrency,
-          maxBufferedFileBytes)
+          maxBufferedFileBytes,
+          unreadableFileHandler)
       } else {
         DataSource(
           sparkSession,
@@ -276,7 +320,7 @@ class S3ConnectorSource[T](sparkSession: SparkSession,
     if (batchFiles.nonEmpty) {
       metadataLogCurrentOffset += 1
       val addSuccess = metadataLog.add(metadataLogCurrentOffset, batchFiles.map {
-        case FileMetadata(path, timestamp, _, _, _) =>
+        case FileMetadata(path, timestamp, _, _, _, _) =>
           FileEntry(path = path, timestamp = timestamp, batchId = metadataLogCurrentOffset)
       }.toArray)
 
@@ -290,7 +334,7 @@ class S3ConnectorSource[T](sparkSession: SparkSession,
           knownFileInfo.put(metadataLogCurrentOffset, info)
         }
         val messageIds = batchFiles.map {
-          case FileMetadata(path, _, messageId, _, _) =>
+          case FileMetadata(path, _, messageId, _, _, _) =>
             fileCache.markProcessed(path)
             logDebug(s"New file in fetchMaxOffset: $path")
             messageId
@@ -331,6 +375,7 @@ class S3ConnectorSource[T](sparkSession: SparkSession,
     purgeCache()
     metadataLog.commit()
     logQueueClientMetrics()
+    logParkedFiles()
   }
 
   override def stop(): Unit = {
@@ -342,6 +387,7 @@ class S3ConnectorSource[T](sparkSession: SparkSession,
     }
 
     logQueueClientMetrics()
+    logParkedFiles()
   }
 
   override def toString: String = s"S3ConnectorSource[${queueClient.queueUrl}]"
@@ -354,6 +400,24 @@ class S3ConnectorSource[T](sparkSession: SparkSession,
       case Failure(e) =>
         logError("failed to purge fileCache", e)
         None
+    }
+  }
+
+  // The executors count the files they parked in an accumulator, the driver reads it when a batch is committed.
+  private def logParkedFiles(): Unit = {
+    val excluded = excludedNotifications.get()
+    if (excluded > excludedNotificationsLogged) {
+      logWarning(s"s3conn dropped ${excluded - excludedNotificationsLogged} notifications of excluded buckets or " +
+        s"prefixes ($exclusions); $excluded since the query started")
+      excludedNotificationsLogged = excluded
+    }
+    parkedFileCounter.foreach { counter =>
+      val total = counter.sum
+      if (total > parkedFilesLogged) {
+        logWarning(s"s3conn parked ${total - parkedFilesLogged} unreadable files (access denied) in the queue " +
+          s"${parkingQueueUrl.getOrElse("")}; ${total} files parked since the query started")
+        parkedFilesLogged = total
+      }
     }
   }
 

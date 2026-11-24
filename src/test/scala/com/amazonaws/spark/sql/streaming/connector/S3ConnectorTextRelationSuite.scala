@@ -19,12 +19,15 @@ package com.amazonaws.spark.sql.streaming.connector
 import java.io.{File, FileOutputStream}
 import java.net.URI
 import java.nio.charset.StandardCharsets
-import java.nio.file.Files
+import java.nio.file.{AccessDeniedException, Files}
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.GZIPOutputStream
 
+import scala.collection.JavaConverters._
+
 import com.amazonaws.spark.sql.streaming.connector.TestUtils.withTestTempDir
-import org.apache.hadoop.fs.{FileStatus, Path, RawLocalFileSystem}
+import org.apache.hadoop.fs.{FileStatus, FSDataInputStream, FSInputStream, Path, RawLocalFileSystem}
 import org.scalatest.matchers.should.Matchers.convertToAnyShouldWrapper
 
 import org.apache.spark.sql.{DataFrame, Row}
@@ -45,6 +48,32 @@ class CountingFileSystem extends RawLocalFileSystem {
 
 object CountingFileSystem {
   val lists = new AtomicInteger(0)
+}
+
+// Local file system that answers like S3 does for a role without permission: 403 when the file is opened (names that
+// start with denied-open), or only at the first read, which is what S3A does with a known size (denied-read).
+// broken-open fails with a plain IOException, which is not an access denied.
+class DenyingFileSystem extends RawLocalFileSystem {
+  override def getScheme: String = "denyfs"
+  override def getUri: URI = URI.create("denyfs:///")
+
+  override def open(f: Path, bufferSize: Int): FSDataInputStream = {
+    val name = f.getName
+    if (name.startsWith("denied-open")) {
+      throw new AccessDeniedException(f.toString, "getFileStatus", "403 Forbidden")
+    } else if (name.startsWith("broken-open")) {
+      throw new java.io.IOException("connection reset by peer")
+    } else if (name.startsWith("denied-read")) {
+      new FSDataInputStream(new FSInputStream {
+        override def seek(pos: Long): Unit = {}
+        override def getPos: Long = 0L
+        override def seekToNewSource(targetPos: Long): Boolean = false
+        override def read(): Int = throw new AccessDeniedException(f.toString, "read", "403 Forbidden")
+      })
+    } else {
+      super.open(f, bufferSize)
+    }
+  }
 }
 
 class S3ConnectorTextRelationSuite extends S3ConnectorTestBase with SharedSparkSession {
@@ -277,6 +306,157 @@ class S3ConnectorTextRelationSuite extends S3ConnectorTestBase with SharedSparkS
         S3SparkUtils.ofRows(spark, LogicalRelation(newConcurrentRelation(Seq(target)), isStreaming = false)).collect()
       }
       e.getMessage should include("S3 event said 99")
+    }
+  }
+
+  private def parkingRelation(
+      paths: Seq[String],
+      readConcurrency: Int,
+      handler: Option[UnreadableFileHandler]): S3ConnectorTextRelation = {
+    spark.sparkContext.hadoopConfiguration.set("fs.denyfs.impl", classOf[DenyingFileSystem].getName)
+    new S3ConnectorTextRelation(spark.sqlContext, paths, textSchema, spark.sessionState.newHadoopConf(),
+      256, false, 1, readConcurrency, S3ConnectorTextRelation.DefaultMaxBufferedFileBytes, handler)
+  }
+
+  private def parked(sent: ConcurrentLinkedQueue[(String, String)]): Seq[String] = {
+    import org.json4s.DefaultFormats
+    import org.json4s.jackson.JsonMethods.parse
+    implicit val formats: DefaultFormats.type = DefaultFormats
+    sent.asScala.toSeq.map { case (_, body) =>
+      (parse(body) \ "Records" \ "s3" \ "object" \ "key").extract[Array[String]].head
+    }.sorted
+  }
+
+  Seq(1, 4).foreach { readConcurrency =>
+    val reader = if (readConcurrency == 1) "sequential" else "concurrent"
+
+    test(s"$reader reader: a file that answers 403 is skipped, parked and counted, the rest of the batch is read") {
+      withTestTempDir { dir =>
+        val files = Seq(
+          "denyfs://" + write(dir, "ok1", "a\nb\n"),
+          "denyfs://" + write(dir, "denied-open-1", "never\n"),
+          "denyfs://" + write(dir, "ok2", "c\n"),
+          "denyfs://" + write(dir, "denied-read-2", "never\n"),
+          "denyfs://" + write(dir, "ok3", "d\n"))
+        val sent = new ConcurrentLinkedQueue[(String, String)]()
+        UnreadableFileHandler.senderFactory = _ => new ParkingSender {
+          override def send(queueUrl: String, body: String): Unit = sent.add((queueUrl, body))
+        }
+        UnreadableFileHandler.resetSenders()
+        val counter = spark.sparkContext.longAccumulator("test-parked")
+        val handler = new UnreadableFileHandler(ParkingSpec("https://sqs.test/parked", "us-east-1"), counter)
+
+        val rows = S3SparkUtils.ofRows(spark, LogicalRelation(
+          parkingRelation(files, readConcurrency, Some(handler)), isStreaming = false))
+
+        sorted(rows) shouldBe Seq("a", "b", "c", "d")
+        counter.sum shouldBe 2L
+        sent.asScala.map(_._1).toSet shouldBe Set("https://sqs.test/parked")
+        parked(sent).map(_.split("/").last) shouldBe Seq("denied-open-1", "denied-read-2")
+      }
+    }
+
+    test(s"$reader reader: a file that cannot be parked fails the batch instead of being lost") {
+      withTestTempDir { dir =>
+        val files = Seq(
+          "denyfs://" + write(dir, "ok1", "a\n"),
+          "denyfs://" + write(dir, "denied-open-1", "never\n"))
+        UnreadableFileHandler.senderFactory = _ => new ParkingSender {
+          override def send(queueUrl: String, body: String): Unit =
+            throw new S3ConnectorException("parking queue is down")
+        }
+        UnreadableFileHandler.resetSenders()
+        val counter = spark.sparkContext.longAccumulator("test-parked-fail")
+        val handler = new UnreadableFileHandler(ParkingSpec("https://sqs.test/parked", "us-east-1"), counter)
+
+        val e = intercept[Exception] {
+          S3SparkUtils.ofRows(spark, LogicalRelation(
+            parkingRelation(files, readConcurrency, Some(handler)), isStreaming = false)).collect()
+        }
+        e.getMessage should include("parking queue is down")
+        counter.sum shouldBe 0L
+      }
+    }
+
+    test(s"$reader reader: without a parking queue a 403 still fails the batch (off by default)") {
+      withTestTempDir { dir =>
+        val files = Seq(
+          "denyfs://" + write(dir, "ok1", "a\n"),
+          "denyfs://" + write(dir, "denied-open-1", "never\n"))
+        val e = intercept[Exception] {
+          S3SparkUtils.ofRows(spark, LogicalRelation(
+            parkingRelation(files, readConcurrency, None), isStreaming = false)).collect()
+        }
+        e.getMessage should include("403 Forbidden")
+      }
+    }
+
+    test(s"$reader reader: an error that is not a 403 is not parked and fails the batch") {
+      withTestTempDir { dir =>
+        val files = Seq(
+          "denyfs://" + write(dir, "ok1", "a\n"),
+          "denyfs://" + write(dir, "broken-open-1", "never\n"))
+        val sent = new ConcurrentLinkedQueue[(String, String)]()
+        UnreadableFileHandler.senderFactory = _ => new ParkingSender {
+          override def send(queueUrl: String, body: String): Unit = sent.add((queueUrl, body))
+        }
+        UnreadableFileHandler.resetSenders()
+        val counter = spark.sparkContext.longAccumulator("test-parked-other")
+        val handler = new UnreadableFileHandler(ParkingSpec("https://sqs.test/parked", "us-east-1"), counter)
+
+        val e = intercept[Exception] {
+          S3SparkUtils.ofRows(spark, LogicalRelation(
+            parkingRelation(files, readConcurrency, Some(handler)), isStreaming = false)).collect()
+        }
+        e.getMessage should include("connection reset by peer")
+        sent.size() shouldBe 0
+        counter.sum shouldBe 0L
+      }
+    }
+  }
+
+  test("a compressed file that answers 403 at its first read is parked too, not only an uncompressed one") {
+    withTestTempDir { dir =>
+      val files = Seq(
+        "denyfs://" + writeGzip(dir, "ok1.gz", "a\nb\n"),
+        // the codec reads the gzip header when the stream is created: that is where the 403 shows up
+        "denyfs://" + write(dir, "denied-read-compressed.gz", "never\n"))
+      val sent = new ConcurrentLinkedQueue[(String, String)]()
+      UnreadableFileHandler.senderFactory = _ => new ParkingSender {
+        override def send(queueUrl: String, body: String): Unit = sent.add((queueUrl, body))
+      }
+      UnreadableFileHandler.resetSenders()
+      val counter = spark.sparkContext.longAccumulator("test-parked-gz")
+      val handler = new UnreadableFileHandler(ParkingSpec("https://sqs.test/parked", "us-east-1"), counter)
+
+      Seq(1, 4).foreach { readConcurrency =>
+        counter.reset()
+        sent.clear()
+        sorted(S3SparkUtils.ofRows(spark, LogicalRelation(
+          parkingRelation(files, readConcurrency, Some(handler)), isStreaming = false))) shouldBe Seq("a", "b")
+        counter.sum shouldBe 1L
+        parked(sent).map(_.split("/").last) shouldBe Seq("denied-read-compressed.gz")
+      }
+    }
+  }
+
+  test("a parked file keeps the size and eTag of the S3 event in its notification") {
+    withTestTempDir { dir =>
+      val denied = "denyfs://" + write(dir, "denied-open-1", "never\n")
+      val target = S3ConnectorTextRelation.withKnownInfo(denied, 6L, "tag-1")
+      val sent = new ConcurrentLinkedQueue[(String, String)]()
+      UnreadableFileHandler.senderFactory = _ => new ParkingSender {
+        override def send(queueUrl: String, body: String): Unit = sent.add((queueUrl, body))
+      }
+      UnreadableFileHandler.resetSenders()
+      val handler = new UnreadableFileHandler(
+        ParkingSpec("https://sqs.test/parked", "us-east-1"), spark.sparkContext.longAccumulator("test-parked-info"))
+
+      S3SparkUtils.ofRows(spark, LogicalRelation(
+        parkingRelation(Seq(target), 4, Some(handler)), isStreaming = false)).collect() shouldBe empty
+      sent.size() shouldBe 1
+      sent.peek()._2 should include("\"size\":6")
+      sent.peek()._2 should include("\"eTag\":\"tag-1\"")
     }
   }
 }

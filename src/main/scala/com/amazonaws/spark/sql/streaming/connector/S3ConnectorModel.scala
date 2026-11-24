@@ -35,4 +35,6 @@ case class FileMetadata[T](filePath: String,
                         timestampMs: Long,
                         messageId: Option[T],
                         sizeBytes: Option[Long] = None,
-                        eTag: Option[String] = None)
+                        eTag: Option[String] = None,
+                        // Set for a notification that came back from the parking queue: when the connector parked it.
+                        parkedAtMs: Option[Long] = None)

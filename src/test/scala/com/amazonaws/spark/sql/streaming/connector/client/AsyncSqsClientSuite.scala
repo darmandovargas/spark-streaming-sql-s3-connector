@@ -22,7 +22,7 @@ import java.util.concurrent.atomic.LongAdder
 import scala.collection.JavaConverters.seqAsJavaListConverter
 import scala.collection.mutable.ArrayBuffer
 
-import com.amazonaws.spark.sql.streaming.connector.{FileMetadata, S3ConnectorSourceOptions, S3ConnectorTestBase}
+import com.amazonaws.spark.sql.streaming.connector.{FileMetadata, S3ConnectorSourceOptions, S3ConnectorTestBase, UnreadableFileHandler}
 import com.amazonaws.spark.sql.streaming.connector.S3ConnectorSourceOptions.{MAX_FILES_PER_TRIGGER, QUEUE_URL, SQS_KEEP_MESSAGE_FOR_CONSUMER_ERROR, SQS_MAX_CONCURRENCY}
 import com.amazonaws.spark.sql.streaming.connector.TestUtils.{doReturnMock, verifyMetrics}
 import com.amazonaws.spark.sql.streaming.connector.client.AsyncSqsClientImpl.MAX_SQS_BATCH_SIZE
@@ -560,6 +560,77 @@ class AsyncSqsClientSuite extends S3ConnectorTestBase{
       seen.size() shouldBe 1
       seen.peek().sizeBytes shouldBe Some(16L)
       seen.peek().eTag shouldBe Some("etag")
+    } finally {
+      client.close()
+    }
+  }
+
+  test ("a parked notification is read as new: marker kept, event time replaced by now, key decoded") {
+    val parkedBody = UnreadableFileHandler.parkedMessageBody(
+      "testbucket", "dir with space/file+plus.gz", Some((16L, "etag")), 1000L)
+    val parkedMsg = Message.builder().messageId("m1").receiptHandle("receiptHandle1").body(parkedBody).build
+    setMockReceiveMassageResponseFirstSuccessAndRestEmpty(mockAsyncClient, parkedMsg, 1)
+    setMockDeleteMassageResponse(mockAsyncClient)
+    val seen = new java.util.concurrent.ConcurrentLinkedQueue[FileMetadata[String]]()
+    val sourceOptions = S3ConnectorSourceOptions(defaultOptionMap)
+    val client = new AsyncSqsClientImpl[String](
+      mockAsyncClient,
+      sourceOptions,
+      Some((data: FileMetadata[String]) => { seen.add(data); true })
+    )
+    val before = System.currentTimeMillis()
+    try {
+      client.asyncFetch(sourceOptions.queueFetchWaitTimeoutSeconds)
+      seen.size() shouldBe 1
+      val file = seen.peek()
+      file.parkedAtMs shouldBe Some(1000L)
+      file.filePath shouldBe "s3://testbucket/dir with space/file+plus.gz"
+      file.sizeBytes shouldBe Some(16L)
+      // the event time in the body is 1970: it must not make the file look expired
+      file.timestampMs should be >= before
+    } finally {
+      client.close()
+    }
+  }
+
+  test ("a parked notification without a readable parking time is always read") {
+    val body = UnreadableFileHandler.parkedMessageBody("testbucket", "k", None, 1000L)
+      .replace("1970-01-01T00:00:01.000Z\"}", "not-a-time\"}")
+    body should include("not-a-time")
+    val parkedMsg = Message.builder().messageId("m1").receiptHandle("receiptHandle1").body(body).build
+    setMockReceiveMassageResponseFirstSuccessAndRestEmpty(mockAsyncClient, parkedMsg, 1)
+    setMockDeleteMassageResponse(mockAsyncClient)
+    val seen = new java.util.concurrent.ConcurrentLinkedQueue[FileMetadata[String]]()
+    val sourceOptions = S3ConnectorSourceOptions(defaultOptionMap)
+    val client = new AsyncSqsClientImpl[String](
+      mockAsyncClient,
+      sourceOptions,
+      Some((data: FileMetadata[String]) => { seen.add(data); true })
+    )
+    try {
+      client.asyncFetch(sourceOptions.queueFetchWaitTimeoutSeconds)
+      seen.size() shouldBe 1
+      seen.peek().parkedAtMs shouldBe Some(Long.MaxValue)
+    } finally {
+      client.close()
+    }
+  }
+
+  test ("a normal notification is not marked as parked and keeps its event time") {
+    setMockReceiveMassageResponseFirstSuccessAndRestEmpty(mockAsyncClient, objectCreatedMsg, 1)
+    setMockDeleteMassageResponse(mockAsyncClient)
+    val seen = new java.util.concurrent.ConcurrentLinkedQueue[FileMetadata[String]]()
+    val sourceOptions = S3ConnectorSourceOptions(defaultOptionMap)
+    val client = new AsyncSqsClientImpl[String](
+      mockAsyncClient,
+      sourceOptions,
+      Some((data: FileMetadata[String]) => { seen.add(data); true })
+    )
+    try {
+      client.asyncFetch(sourceOptions.queueFetchWaitTimeoutSeconds)
+      seen.size() shouldBe 1
+      seen.peek().parkedAtMs shouldBe None
+      seen.peek().timestampMs shouldBe 1676415211748L
     } finally {
       client.close()
     }
