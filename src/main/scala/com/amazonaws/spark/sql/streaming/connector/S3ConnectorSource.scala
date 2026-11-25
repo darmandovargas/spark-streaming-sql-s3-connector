@@ -28,6 +28,7 @@ import org.apache.hadoop.fs.{FSDataOutputStream, GlobPattern, Path}
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.connector.read.streaming.ReportsSourceMetrics
 import org.apache.spark.sql.execution.datasources.{DataSource, LogicalRelation}
 import org.apache.spark.sql.execution.streaming._
 import com.amazonaws.spark.sql.streaming.connector.SparkCompat.{FileEntry, FileStreamSourceOffset}
@@ -40,7 +41,7 @@ class S3ConnectorSource[T](sparkSession: SparkSession,
                         metadataPath: String,
                         options: Map[String, String],
                         userSchema: Option[StructType])
-  extends Source with Logging {
+  extends Source with ReportsSourceMetrics with Logging {
 
   private val sourceOptions = S3ConnectorSourceOptions(options)
 
@@ -402,6 +403,15 @@ class S3ConnectorSource[T](sparkSession: SparkSession,
     logQueueClientMetrics()
     logParkedFiles()
   }
+
+  /**
+   * Spark puts these in the progress of the query (sources[].metrics, also in its log line): the running count of the
+   * notifications that the exclusions dropped, for the total and for each entry. Cumulative and without side effects,
+   * so the log report of each commit is not affected; the application turns them into metrics. Empty when no exclusion
+   * is configured.
+   */
+  override def metrics(latestConsumedOffset: java.util.Optional[org.apache.spark.sql.connector.read.streaming.Offset]
+                      ): java.util.Map[String, String] = exclusionCounters.sourceMetricsOrEmpty()
 
   override def toString: String = s"S3ConnectorSource[${queueClient.queueUrl}]"
 

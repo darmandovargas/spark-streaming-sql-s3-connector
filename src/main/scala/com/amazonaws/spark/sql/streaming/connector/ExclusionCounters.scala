@@ -39,6 +39,22 @@ final class ExclusionCounters(exclusions: PathExclusions) {
 
   def total: Long = counters.values.map(_.sum).sum
 
+  /**
+   * The running count of each entry that has dropped something since the query started. It resets nothing, so it can be
+   * read as often as Spark asks for the metrics of the source (also by a progress event that is never reported).
+   */
+  def snapshot(): Map[String, Long] = counters.flatMap { case (entry, adder) =>
+    val n = adder.sum
+    if (n > 0) Some(entry -> n) else None
+  }
+
+  /**
+   * The metrics of the source for the progress of the query (see ReportsSourceMetrics): empty when no exclusion is
+   * configured, so a query without exclusions has nothing added to its progress.
+   */
+  def sourceMetricsOrEmpty(): java.util.Map[String, String] =
+    if (counters.isEmpty) java.util.Collections.emptyMap[String, String]() else ExclusionCounters.sourceMetrics(snapshot())
+
   /** The counts since the last report, with the entries that have none left out, or None if nothing was dropped. */
   def takeReport(): Option[ExclusionReport] = synchronized {
     val now = counters.map { case (entry, adder) => entry -> adder.sum }
@@ -52,6 +68,23 @@ final class ExclusionCounters(exclusions: PathExclusions) {
 }
 
 object ExclusionCounters {
+
+  /** Key of the running total (every entry) in the metrics of the source. */
+  val MetricTotal = "s3conn.excludedTotal"
+
+  /** Prefix of the key of an entry (`bucket` or `bucket/prefix`) that has dropped something in those metrics. */
+  val MetricEntryPrefix = "s3conn.excludedEntry."
+
+  /**
+   * The running counts as the metrics of the source: the total (also 0, so a query with exclusions that dropped nothing
+   * says so) and one key for each entry that dropped something. Values are strings because Spark's progress is.
+   */
+  def sourceMetrics(counts: Map[String, Long]): java.util.Map[String, String] = {
+    val metrics = new java.util.LinkedHashMap[String, String]()
+    metrics.put(MetricTotal, counts.values.sum.toString)
+    counts.toSeq.sortBy(_._1).foreach { case (entry, n) => metrics.put(MetricEntryPrefix + entry, n.toString) }
+    metrics
+  }
 
   /** spark.s3conn.logExcludedCounts: true when it is not set. */
   def parseLogCounts(value: Option[String]): Boolean = value.map(_.trim.toLowerCase(java.util.Locale.ROOT)) match {

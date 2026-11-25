@@ -18,7 +18,11 @@ package com.amazonaws.spark.sql.streaming.connector
 
 import java.util.concurrent.{CountDownLatch, Executors, TimeUnit}
 
+import scala.collection.JavaConverters._
+
 import org.scalatest.matchers.should.Matchers.convertToAnyShouldWrapper
+
+import org.apache.spark.sql.connector.read.streaming.ReportsSourceMetrics
 
 class ExclusionCountersSuite extends S3ConnectorTestBase {
 
@@ -81,6 +85,47 @@ class ExclusionCountersSuite extends S3ConnectorTestBase {
     val e = intercept[IllegalArgumentException] { ExclusionCounters.parseLogCounts(Some("maybe")) }
     e.getMessage should include("spark.s3conn.logExcludedCounts")
     e.getMessage should include("true or false")
+  }
+
+  test("the snapshot has the running count of each entry that dropped something and does not reset it") {
+    val counters = new ExclusionCounters(exclusions)
+    counters.snapshot() shouldBe Map.empty
+
+    (1 to 3).foreach(_ => counters.count("closed-bucket"))
+    counters.count("egdp-bucket/apiary-")
+    counters.snapshot() shouldBe Map("closed-bucket" -> 3L, "egdp-bucket/apiary-" -> 1L)
+    // reading it twice gives the same: a progress event that is never reported loses nothing
+    counters.snapshot() shouldBe Map("closed-bucket" -> 3L, "egdp-bucket/apiary-" -> 1L)
+
+    // the log report takes its own period and leaves the running counts as they are
+    counters.takeReport().get.period shouldBe Map("closed-bucket" -> 3L, "egdp-bucket/apiary-" -> 1L)
+    counters.snapshot() shouldBe Map("closed-bucket" -> 3L, "egdp-bucket/apiary-" -> 1L)
+    counters.count("closed-bucket")
+    counters.snapshot() shouldBe Map("closed-bucket" -> 4L, "egdp-bucket/apiary-" -> 1L)
+  }
+
+  test("the source metrics have the total and the entries that dropped something, as strings") {
+    val metrics = ExclusionCounters.sourceMetrics(Map("closed-bucket" -> 8L, "egdp-bucket/apiary-" -> 12000L))
+    metrics.asScala shouldBe Map(
+      "s3conn.excludedTotal" -> "12008",
+      "s3conn.excludedEntry.closed-bucket" -> "8",
+      "s3conn.excludedEntry.egdp-bucket/apiary-" -> "12000")
+  }
+
+  test("with a list but nothing dropped the source metrics have the total 0, and with no list they are empty") {
+    val counters = new ExclusionCounters(exclusions)
+    ExclusionCounters.sourceMetrics(counters.snapshot()).asScala shouldBe Map("s3conn.excludedTotal" -> "0")
+    // no exclusions configured (the EGDP s3-logs-driver): nothing is added to the progress of the query
+    new ExclusionCounters(PathExclusions.parse(None)).sourceMetricsOrEmpty().isEmpty shouldBe true
+    new ExclusionCounters(PathExclusions.parse(Some(" , "))).sourceMetricsOrEmpty().isEmpty shouldBe true
+    counters.sourceMetricsOrEmpty().asScala shouldBe Map("s3conn.excludedTotal" -> "0")
+    counters.count("closed-bucket")
+    counters.sourceMetricsOrEmpty().asScala shouldBe
+      Map("s3conn.excludedTotal" -> "1", "s3conn.excludedEntry.closed-bucket" -> "1")
+  }
+
+  test("the source is a ReportsSourceMetrics, the interface Spark asks for the metrics it shows in the progress of the query") {
+    classOf[ReportsSourceMetrics].isAssignableFrom(classOf[S3ConnectorSource[_]]) shouldBe true
   }
 
   test("the counts are exact when the consumer threads of the driver add while the driver reports") {
