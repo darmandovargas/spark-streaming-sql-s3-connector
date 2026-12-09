@@ -112,6 +112,12 @@ class S3ConnectorSource[T](sparkSession: SparkSession,
   private val parkingQueueUrl: Option[String] = confValue(PARKING_QUEUE_URL).map(_.trim).filter(_.nonEmpty)
   private val unreadableFileAction: UnreadableFileAction =
     UnreadableFileHandler.resolveAction(confValue(UNREADABLE_FILE_ACTION), parkingQueueUrl)
+  // A text source with two string columns asks for the path of the file of each line (see S3ConnectorTextRelation.wantsPath).
+  // The text data source of Spark cannot fill the second column, so it is only possible with the read without listing.
+  // Other formats, and a text source with a partition column, are not affected.
+  require(!S3ConnectorTextRelation.wantsPath(sourceOptions.fileFormat, schema, partitionColumns) || readWithoutListing,
+    "A text schema with a path column (two string columns) needs the text format read without listing " +
+      "(spark.s3conn.readWithoutListing=true, no special text options)")
   if (unreadableFileAction != UnreadableFileAction.Fail) {
     require(readWithoutListing, s"$UNREADABLE_FILE_ACTION=${unreadableFileAction.name} needs the text format read " +
       "without listing (spark.s3conn.readWithoutListing=true)")

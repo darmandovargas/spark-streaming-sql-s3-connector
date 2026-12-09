@@ -59,6 +59,7 @@ class S3ConnectorTextRelation(
     val maxBuffered = maxBufferedFileBytes
     val unreadable = unreadableFiles
     val numTasks = S3ConnectorTextRelation.numReadTasks(paths.length, filesPerTask, minReadTasks)
+    val withPath = S3ConnectorTextRelation.emitsPath(schema)
 
     sc.parallelize(paths, numTasks).mapPartitions { pathIter =>
       val conf = new Configuration(false)
@@ -67,11 +68,11 @@ class S3ConnectorTextRelation(
       if (concurrency <= 1) {
         pathIter.flatMap { target =>
           val (p, known) = S3ConnectorTextRelation.parseTarget(target)
-          S3ConnectorTextRelation.readLines(new Path(p), conf, codecs, ignoreMissing, known, unreadable)
+          S3ConnectorTextRelation.readLines(new Path(p), conf, codecs, ignoreMissing, known, unreadable, withPath)
         }
       } else {
         S3ConnectorTextRelation.readConcurrently(
-          pathIter, conf, codecs, ignoreMissing, concurrency, maxBuffered, unreadable)
+          pathIter, conf, codecs, ignoreMissing, concurrency, maxBuffered, unreadable, withPath)
       }
     }
   }
@@ -156,6 +157,20 @@ object S3ConnectorTextRelation {
     "wholetext", "linesep", "encoding", "charset",
     "recursivefilelookup", "modifiedbefore", "modifiedafter")
 
+  // The schema decides what a row holds. One string column: the line. Two string columns: the line and the path of the
+  // file it came from, as the reader opened it (for example s3a://bucket/key), so an application can take from the
+  // path what the line does not carry (the bucket the file was delivered to).
+  def emitsPath(schema: StructType): Boolean = schema.fields.length == 2
+
+  // The source asks for the path column when it reads text, without partition columns, with two string columns. Any
+  // other source (csv, json, parquet, a text source with a partition column) keeps its own meaning for two columns.
+  def wantsPath(fileFormat: String, schema: StructType, partitionColumns: Seq[String]): Boolean =
+    fileFormat.equalsIgnoreCase("text") && partitionColumns.isEmpty && emitsPath(schema) &&
+      schema.fields.forall(_.dataType == StringType)
+
+  private def rowOf(line: String, filePath: String, withPath: Boolean): Row =
+    if (withPath) Row(line, filePath) else Row(line)
+
   def supports(
       fileFormat: String,
       schema: StructType,
@@ -163,8 +178,8 @@ object S3ConnectorTextRelation {
       options: Map[String, String]): Boolean = {
     fileFormat.equalsIgnoreCase("text") &&
       partitionColumns.isEmpty &&
-      schema.fields.length == 1 &&
-      schema.fields.head.dataType == StringType &&
+      (schema.fields.length == 1 || schema.fields.length == 2) &&
+      schema.fields.forall(_.dataType == StringType) &&
       !options.keys.exists(k => UnsupportedOptions.contains(k.toLowerCase))
   }
 
@@ -176,8 +191,10 @@ object S3ConnectorTextRelation {
       codecs: CompressionCodecFactory,
       ignoreMissing: Boolean,
       known: Option[(Long, String)] = None,
-      unreadable: Option[UnreadableFileHandler] = None): Iterator[Row] = {
+      unreadable: Option[UnreadableFileHandler] = None,
+      withPath: Boolean = false): Iterator[Row] = {
     val fs = path.getFileSystem(conf)
+    val filePath = if (withPath) path.toString else null
     val raw: InputStream =
       try {
         openKnown(fs, path, known)
@@ -224,7 +241,7 @@ object S3ConnectorTextRelation {
           close()
           null
         } else {
-          Row(new String(text.getBytes, 0, text.getLength, StandardCharsets.UTF_8))
+          rowOf(new String(text.getBytes, 0, text.getLength, StandardCharsets.UTF_8), filePath, withPath)
         }
       }
 
@@ -257,9 +274,10 @@ object S3ConnectorTextRelation {
       ignoreMissing: Boolean,
       concurrency: Int,
       maxBuffered: Long,
-      unreadable: Option[UnreadableFileHandler] = None): ConcurrentFileReader =
+      unreadable: Option[UnreadableFileHandler] = None,
+      withPath: Boolean = false): ConcurrentFileReader =
     new ConcurrentFileReader(
-      pathIter, conf, codecs, ignoreMissing, math.max(1, concurrency), math.max(1L, maxBuffered), unreadable)
+      pathIter, conf, codecs, ignoreMissing, math.max(1, concurrency), math.max(1L, maxBuffered), unreadable, withPath)
 
   private val readerThreadIds = new AtomicInteger(0)
 
@@ -273,7 +291,8 @@ object S3ConnectorTextRelation {
       ignoreMissing: Boolean,
       concurrency: Int,
       maxBuffered: Long,
-      unreadable: Option[UnreadableFileHandler] = None) extends Iterator[Row] with AutoCloseable {
+      unreadable: Option[UnreadableFileHandler] = None,
+      withPath: Boolean = false) extends Iterator[Row] with AutoCloseable {
 
     @volatile private var closed = false
     private val permits = new Semaphore(concurrency)
@@ -453,6 +472,7 @@ object S3ConnectorTextRelation {
       private val in: InputStream = if (codec == null) raw else codec.createInputStream(raw)
       private val reader = new LineReader(in, conf)
       private val text = new Text()
+      private val filePath = if (withPath) fetched.path.toString else null
       private var done = false
       private var pending: Row = advance()
 
@@ -463,7 +483,7 @@ object S3ConnectorTextRelation {
           close()
           null
         } else {
-          Row(new String(text.getBytes, 0, text.getLength, StandardCharsets.UTF_8))
+          rowOf(new String(text.getBytes, 0, text.getLength, StandardCharsets.UTF_8), filePath, withPath)
         }
       }
 

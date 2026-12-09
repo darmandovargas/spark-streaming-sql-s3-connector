@@ -258,6 +258,62 @@ class S3ConnectorTextRelationSuite extends S3ConnectorTestBase with SharedSparkS
     }
   }
 
+  private val pathSchema = textSchema.add("path", StringType, nullable = false)
+
+  private def viaPathRelation(paths: Seq[String], readConcurrency: Int): DataFrame =
+    S3SparkUtils.ofRows(spark, LogicalRelation(
+      new S3ConnectorTextRelation(spark.sqlContext, paths, pathSchema, spark.sessionState.newHadoopConf(),
+        256, false, 1, readConcurrency), isStreaming = false))
+
+  test("a schema with a second string column asks for the path of the file") {
+    S3ConnectorTextRelation.emitsPath(textSchema) shouldBe false
+    S3ConnectorTextRelation.emitsPath(pathSchema) shouldBe true
+    S3ConnectorTextRelation.supports("text", pathSchema, Seq.empty, Map.empty) shouldBe true
+    S3ConnectorTextRelation.supports("text", pathSchema, Seq("dt"), Map.empty) shouldBe false
+    S3ConnectorTextRelation.supports("text", pathSchema, Seq.empty, Map("lineSep" -> ",")) shouldBe false
+    S3ConnectorTextRelation.supports("text", pathSchema.add("n", StringType), Seq.empty, Map.empty) shouldBe false
+    S3ConnectorTextRelation.supports("text", textSchema.add("n", IntegerType), Seq.empty, Map.empty) shouldBe false
+  }
+
+  test("only a text source without partition columns and with two string columns asks for the path") {
+    S3ConnectorTextRelation.wantsPath("text", pathSchema, Seq.empty) shouldBe true
+    S3ConnectorTextRelation.wantsPath("TEXT", pathSchema, Seq.empty) shouldBe true
+    S3ConnectorTextRelation.wantsPath("text", textSchema, Seq.empty) shouldBe false
+    S3ConnectorTextRelation.wantsPath("text", pathSchema, Seq("path")) shouldBe false
+    S3ConnectorTextRelation.wantsPath("text", textSchema.add("n", IntegerType), Seq.empty) shouldBe false
+    Seq("csv", "json", "parquet").foreach { fmt =>
+      S3ConnectorTextRelation.wantsPath(fmt, pathSchema, Seq.empty) shouldBe false
+    }
+  }
+
+  test("every line comes with the path of its own file, read one file at a time or several at once") {
+    withTestTempDir { dir =>
+      val a = write(dir, "a.log", "a1\na2\n")
+      val b = writeGzip(dir, "b.log.gz", "b1\nb2\nb3\n")
+      val c = write(dir, "c.log", "c1\n")
+      val empty = write(dir, "e.log", "")
+      val expected = Seq(
+        Row("a1", new Path(a).toString), Row("a2", new Path(a).toString),
+        Row("b1", new Path(b).toString), Row("b2", new Path(b).toString), Row("b3", new Path(b).toString),
+        Row("c1", new Path(c).toString))
+      Seq(1, 4).foreach { concurrency =>
+        val rows = viaPathRelation(Seq(a, b, empty, c), concurrency)
+        rows.schema.fields.map(_.name).toSeq shouldBe Seq("log", "path")
+        rows.collect().toSeq.sortBy(r => (r.getString(1), r.getString(0))) shouldBe expected
+      }
+    }
+  }
+
+  test("the path of a line does not carry the size and eTag of the S3 event") {
+    withTestTempDir { dir =>
+      val a = write(dir, "known.log", "x\n")
+      val target = S3ConnectorTextRelation.withKnownInfo(a, 2L, "etag")
+      Seq(1, 4).foreach { concurrency =>
+        viaPathRelation(Seq(target), concurrency).collect().toSeq shouldBe Seq(Row("x", new Path(a).toString))
+      }
+    }
+  }
+
   test("a read target carries the size and eTag of the S3 event") {
     val target = S3ConnectorTextRelation.withKnownInfo("s3://bucket/key", 42L, "abc")
     S3ConnectorTextRelation.parseTarget(target) shouldBe (("s3://bucket/key", Some((42L, "abc"))))
