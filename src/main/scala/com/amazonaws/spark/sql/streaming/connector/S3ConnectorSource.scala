@@ -127,6 +127,12 @@ class S3ConnectorSource[T](sparkSession: SparkSession,
     case UnreadableFileAction.Skip => Some(sparkSession.sparkContext.longAccumulator("s3conn.skippedUnreadableFiles"))
     case UnreadableFileAction.Fail => None
   }
+  // The same files counted for each source bucket, for the progress of the query (metrics() below).
+  private val unreadableBuckets: Option[UnreadableBucketsAccumulator] = parkedFileCounter.map { _ =>
+    val acc = new UnreadableBucketsAccumulator()
+    sparkSession.sparkContext.register(acc, "s3conn.unreadableBuckets")
+    acc
+  }
   private val unreadableFileHandler: Option[UnreadableFileHandler] = parkedFileCounter.map { counter =>
     new UnreadableFileHandler(
       if (unreadableFileAction == UnreadableFileAction.Park) {
@@ -134,7 +140,8 @@ class S3ConnectorSource[T](sparkSession: SparkSession,
       } else {
         None
       },
-      counter)
+      counter,
+      unreadableBuckets)
   }
   private var parkedFilesLogged = 0L
   logInfo(s"Files that cannot be read (403): action ${unreadableFileAction.name}" +
@@ -412,12 +419,14 @@ class S3ConnectorSource[T](sparkSession: SparkSession,
 
   /**
    * Spark puts these in the progress of the query (sources[].metrics, also in its log line): the running count of the
-   * notifications that the exclusions dropped, for the total and for each entry. Cumulative and without side effects,
-   * so the log report of each commit is not affected; the application turns them into metrics. Empty when no exclusion
-   * is configured.
+   * notifications that the exclusions dropped, for the total and for each entry, and, when the job parks or skips the
+   * files it cannot read, the running count of those files for the total and for each source bucket. Cumulative and
+   * without side effects, so the log report of each commit is not affected; the application turns them into metrics.
+   * Empty when no exclusion is configured and unreadable files are not parked or skipped.
    */
   override def metrics(latestConsumedOffset: java.util.Optional[org.apache.spark.sql.connector.read.streaming.Offset]
-                      ): java.util.Map[String, String] = exclusionCounters.sourceMetricsOrEmpty()
+                      ): java.util.Map[String, String] =
+    UnreadableBuckets.merged(exclusionCounters.sourceMetricsOrEmpty(), unreadableBuckets.map(_.value))
 
   override def toString: String = s"S3ConnectorSource[${queueClient.queueUrl}]"
 

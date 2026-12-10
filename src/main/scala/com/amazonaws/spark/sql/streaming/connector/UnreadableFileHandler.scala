@@ -76,12 +76,18 @@ object UnreadableFileAction {
  * Handles an unreadable file: the batch goes on without it. With a parking queue its notification waits there until
  * the permission exists, and then SQS redrive moves it back to the main queue; if the notification cannot be parked
  * the exception reaches Spark and the batch fails loudly. Without a parking queue (action skip) the file is only
- * logged and counted.
+ * logged and counted. The count is kept for each source bucket too (`buckets`), for the progress of the query.
  */
-final class UnreadableFileHandler(parking: Option[ParkingSpec], counter: LongAccumulator)
+final class UnreadableFileHandler(
+    parking: Option[ParkingSpec],
+    counter: LongAccumulator,
+    buckets: Option[UnreadableBucketsAccumulator] = None)
   extends Serializable with Logging {
 
-  def this(spec: ParkingSpec, counter: LongAccumulator) = this(Some(spec), counter)
+  def this(spec: ParkingSpec, counter: LongAccumulator) = this(Some(spec), counter, None)
+
+  def this(spec: ParkingSpec, counter: LongAccumulator, buckets: Option[UnreadableBucketsAccumulator]) =
+    this(Some(spec), counter, buckets)
 
   /** Called by the readers when the file could not be opened or read (nothing of it has been returned yet). */
   def handle(path: String, known: Option[(Long, String)], cause: Throwable): Unit = {
@@ -96,6 +102,7 @@ final class UnreadableFileHandler(parking: Option[ParkingSpec], counter: LongAcc
       UnreadableFileHandler.sender(spec).send(spec.queueUrl, body)
     }
     counter.add(1L)
+    buckets.foreach(_.add(bucket))
   }
 }
 

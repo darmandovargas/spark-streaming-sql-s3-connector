@@ -400,13 +400,17 @@ class S3ConnectorTextRelationSuite extends S3ConnectorTestBase with SharedSparkS
         }
         UnreadableFileHandler.resetSenders()
         val counter = spark.sparkContext.longAccumulator("test-parked")
-        val handler = new UnreadableFileHandler(ParkingSpec("https://sqs.test/parked", "us-east-1"), counter)
+        val buckets = new UnreadableBucketsAccumulator()
+        spark.sparkContext.register(buckets, "test-parked-buckets")
+        val handler = new UnreadableFileHandler(ParkingSpec("https://sqs.test/parked", "us-east-1"), counter, Some(buckets))
 
         val rows = S3SparkUtils.ofRows(spark, LogicalRelation(
           parkingRelation(files, readConcurrency, Some(handler)), isStreaming = false))
 
         sorted(rows) shouldBe Seq("a", "b", "c", "d")
         counter.sum shouldBe 2L
+        // the tasks count the files for their bucket and the driver merges the copies
+        buckets.value.values.sum shouldBe 2L
         sent.asScala.map(_._1).toSet shouldBe Set("https://sqs.test/parked")
         parked(sent).map(_.split("/").last) shouldBe Seq("denied-open-1", "denied-read-2")
       }

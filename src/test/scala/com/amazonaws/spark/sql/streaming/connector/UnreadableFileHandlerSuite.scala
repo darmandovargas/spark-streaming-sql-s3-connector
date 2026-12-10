@@ -125,6 +125,45 @@ class UnreadableFileHandlerSuite extends S3ConnectorTestBase {
     counter.sum shouldBe 1L
   }
 
+  test("park and skip count the unreadable files for each source bucket, and a handler without the accumulator still works") {
+    val sent = new java.util.concurrent.CopyOnWriteArrayList[(String, String)]()
+    UnreadableFileHandler.senderFactory = _ => recordingSender(sent)
+
+    val parkedBuckets = new UnreadableBucketsAccumulator()
+    val parking = new UnreadableFileHandler(
+      ParkingSpec("https://sqs.test/parked", "us-east-1"), new LongAccumulator, Some(parkedBuckets))
+    parking.handle("s3://bucket-a/dir/f1", None, new AccessDeniedException("403"))
+    parking.handle("s3a://bucket-a/dir/f2", Some((1L, "t")), new AccessDeniedException("403"))
+    parking.handle("s3://bucket-b/f3", None, new AccessDeniedException("403"))
+    parkedBuckets.value shouldBe Map("bucket-a" -> 2L, "bucket-b" -> 1L)
+    sent.size() shouldBe 3
+
+    val skippedBuckets = new UnreadableBucketsAccumulator()
+    val skipping = new UnreadableFileHandler(None, new LongAccumulator, Some(skippedBuckets))
+    skipping.handle("s3://bucket-c/x", None, new AccessDeniedException("403"))
+    skippedBuckets.value shouldBe Map("bucket-c" -> 1L)
+    sent.size() shouldBe 3
+
+    // no accumulator (the tests of the readers and older callers): the total counter is all there is
+    val counter = new LongAccumulator
+    new UnreadableFileHandler(None, counter).handle("s3://bucket-d/x", None, new AccessDeniedException("403"))
+    counter.sum shouldBe 1L
+  }
+
+  test("a notification that cannot be parked is not counted for its bucket, the exception reaches the task") {
+    UnreadableFileHandler.senderFactory = _ => new ParkingSender {
+      override def send(queueUrl: String, body: String): Unit = throw new S3ConnectorException("queue down")
+    }
+    val counter = new LongAccumulator
+    val buckets = new UnreadableBucketsAccumulator()
+    val handler = new UnreadableFileHandler(ParkingSpec("https://sqs.test/parked", "us-east-1"), counter, Some(buckets))
+    intercept[S3ConnectorException] {
+      handler.handle("s3://bucket-a/x", None, new AccessDeniedException("403"))
+    }
+    counter.sum shouldBe 0L
+    buckets.isZero shouldBe true
+  }
+
   test("skip logs and counts the file and sends nothing anywhere") {
     val sent = new java.util.concurrent.CopyOnWriteArrayList[(String, String)]()
     UnreadableFileHandler.senderFactory = _ => recordingSender(sent)
