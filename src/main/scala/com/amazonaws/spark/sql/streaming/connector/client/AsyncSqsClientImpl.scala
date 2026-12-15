@@ -31,7 +31,7 @@ import scala.util.control.NonFatal
 import com.amazonaws.spark.sql.streaming.connector.{FileMetadata, S3ConnectorSourceOptions}
 import com.amazonaws.spark.sql.streaming.connector.Utils.{convertTimestampToMills, reportTimeTaken, shutdownAndAwaitTermination}
 import com.amazonaws.spark.sql.streaming.connector.client.AsyncQueueConsumerResults.AsyncQueueConsumerResult
-import com.amazonaws.spark.sql.streaming.connector.client.AsyncSqsClientImpl.{MAX_EVENT_TIME_SKEW_MS, MAX_POOL_SIZE, MAX_SQS_BATCH_SIZE}
+import com.amazonaws.spark.sql.streaming.connector.client.AsyncSqsClientImpl.{MAX_EVENT_TIME_SKEW_MS, MAX_SQS_BATCH_SIZE}
 import org.json4s.{DefaultFormats, MappingException}
 import org.json4s.JsonAST.JValue
 import org.json4s.jackson.JsonMethods.parse
@@ -49,7 +49,17 @@ class AsyncSqsClientImpl[T] (client: SqsAsyncClient,
   override val queueUrl: String = sourceOptions.queueUrl
 
 
-  val poolSize: Int = math.min(sourceOptions.sqsMaxConcurrency, MAX_POOL_SIZE)
+  val poolSize: Int = math.min(sourceOptions.sqsMaxConcurrency, sourceOptions.sqsMaxPoolSize)
+
+  // Every consumer thread long-polls ReceiveMessage and can hold a connection for up to the long polling
+  // wait time, so a shorter acquisition timeout makes deletes and visibility changes fail while waiting.
+  if (sourceOptions.sqsConnectionAcquisitionTimeoutSeconds <= sourceOptions.sqsLongPollWaitTimeSeconds) {
+    logWarning(s"${S3ConnectorSourceOptions.SQS_CONNECTION_ACQUISITION_TIMEOUT_SECONDS} " +
+      s"(${sourceOptions.sqsConnectionAcquisitionTimeoutSeconds}s) is not larger than " +
+      s"${S3ConnectorSourceOptions.SQS_LONG_POLLING_WAIT_TIME_SECONDS} " +
+      s"(${sourceOptions.sqsLongPollWaitTimeSeconds}s): requests can time out waiting for a connection " +
+      s"while long polls hold them")
+  }
 
   override val metrics: AsyncClientMetrics = AsyncSqsClientMetricsImpl()
 
@@ -487,7 +497,6 @@ class AsyncSqsClientImpl[T] (client: SqsAsyncClient,
 }
 
 object AsyncSqsClientImpl {
-  val MAX_POOL_SIZE = 200
   val MAX_SQS_BATCH_SIZE = 10 // limit in sqs async client - up to 10 per batch
   // An eventTime further ahead than this is clamped to now: a forged far-future time would raise the
   // cache's latest timestamp and make later real events look expired.

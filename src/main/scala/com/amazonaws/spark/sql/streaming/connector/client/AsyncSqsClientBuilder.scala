@@ -22,7 +22,6 @@ import java.util.function.Consumer
 import scala.language.implicitConversions
 
 import com.amazonaws.spark.sql.streaming.connector.{ConnectorAwsCredentialsProvider, FileMetadata, S3ConnectorSourceOptions}
-import com.amazonaws.spark.sql.streaming.connector.Utils.DEFAULT_CONNECTION_ACQUIRE_TIMEOUT
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider
 import software.amazon.awssdk.core.client.config.ClientOverrideConfiguration
 import software.amazon.awssdk.core.retry.RetryPolicy
@@ -73,18 +72,23 @@ class AsyncSqsClientBuilder[T] extends AsyncClientBuilder[T] {
       .retryPolicy(retryPolicy)
       .build
 
+    // httpClientBuilder, not httpClient: the SDK then owns the Netty client and closes it with the SQS client
     SqsAsyncClient.builder
-      .httpClient(
-        NettyNioAsyncHttpClient
-        .builder()
-        .maxConcurrency(options.sqsMaxConcurrency)
-        .connectionAcquisitionTimeout(Duration.ofSeconds(DEFAULT_CONNECTION_ACQUIRE_TIMEOUT))
-        .build()
-      )
+      .httpClientBuilder(configureHttpClient(NettyNioAsyncHttpClient.builder(), options))
       .region(Region.of(options.queueRegion))
       .overrideConfiguration(clientOverrideConfiguration)
       .credentialsProvider(credentialsProvider)
       .build
 
+  }
+
+  private[client] def configureHttpClient(
+      builder: NettyNioAsyncHttpClient.Builder,
+      options: S3ConnectorSourceOptions): NettyNioAsyncHttpClient.Builder = {
+    builder
+      .maxConcurrency(options.sqsMaxConcurrency)
+      .connectionAcquisitionTimeout(Duration.ofSeconds(options.sqsConnectionAcquisitionTimeoutSeconds))
+    options.sqsMaxPendingAcquires.foreach(builder.maxPendingConnectionAcquires(_))
+    builder
   }
 }

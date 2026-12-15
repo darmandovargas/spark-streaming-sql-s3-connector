@@ -16,6 +16,7 @@
  */
 package com.amazonaws.spark.sql.streaming.connector.client
 
+import java.time.Duration
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.atomic.LongAdder
 
@@ -23,7 +24,7 @@ import scala.collection.JavaConverters.seqAsJavaListConverter
 import scala.collection.mutable.ArrayBuffer
 
 import com.amazonaws.spark.sql.streaming.connector.{FileMetadata, S3ConnectorFileValidator, S3ConnectorSourceOptions, S3ConnectorTestBase}
-import com.amazonaws.spark.sql.streaming.connector.S3ConnectorSourceOptions.{MAX_FILES_PER_TRIGGER, QUEUE_URL, SQS_KEEP_MESSAGE_FOR_CONSUMER_ERROR, SQS_MAX_CONCURRENCY}
+import com.amazonaws.spark.sql.streaming.connector.S3ConnectorSourceOptions.{MAX_FILES_PER_TRIGGER, QUEUE_URL, SQS_CONNECTION_ACQUISITION_TIMEOUT_SECONDS, SQS_KEEP_MESSAGE_FOR_CONSUMER_ERROR, SQS_MAX_CONCURRENCY, SQS_MAX_PENDING_ACQUIRES, SQS_MAX_POOL_SIZE}
 import com.amazonaws.spark.sql.streaming.connector.TestUtils.{doReturnMock, verifyMetrics}
 import com.amazonaws.spark.sql.streaming.connector.client.AsyncSqsClientImpl.MAX_SQS_BATCH_SIZE
 import org.mockito.ArgumentMatchers.any
@@ -33,6 +34,7 @@ import org.mockito.stubbing.Answer
 import org.scalatest.matchers.should.Matchers.convertToAnyShouldWrapper
 import org.scalatest.prop.TableDrivenPropertyChecks.{forAll, Table}
 import software.amazon.awssdk.core.exception.SdkException
+import software.amazon.awssdk.http.nio.netty.NettyNioAsyncHttpClient
 import software.amazon.awssdk.services.sqs.SqsAsyncClient
 import software.amazon.awssdk.services.sqs.model._
 
@@ -586,6 +588,57 @@ class AsyncSqsClientSuite extends S3ConnectorTestBase{
     processResult.get shouldBe false
 
     verifyMetrics(asyncClient.metrics, expectedDeleteMessageFailedCount = 1)
+  }
+
+  private def consumerPoolSize(options: Map[String, String]): Int = {
+    val client = new AsyncSqsClientImpl(mockAsyncClient, S3ConnectorSourceOptions(options), None)
+    try {
+      client.poolSize
+    } finally {
+      client.close()
+    }
+  }
+
+  test ("consumer pool is capped at 200 by default") {
+    consumerPoolSize(defaultOptionMap + (SQS_MAX_CONCURRENCY -> "500")) shouldBe 200
+  }
+
+  test ("consumer pool follows maxPoolSize when it is above the previous fixed limit") {
+    consumerPoolSize(defaultOptionMap + (SQS_MAX_CONCURRENCY -> "500", SQS_MAX_POOL_SIZE -> "400")) shouldBe 400
+  }
+
+  test ("consumer pool is limited by maxPoolSize") {
+    consumerPoolSize(defaultOptionMap + (SQS_MAX_CONCURRENCY -> "500", SQS_MAX_POOL_SIZE -> "20")) shouldBe 20
+  }
+
+  test ("consumer pool is limited by maxConcurrency when maxPoolSize is larger") {
+    consumerPoolSize(defaultOptionMap + (SQS_MAX_CONCURRENCY -> "30", SQS_MAX_POOL_SIZE -> "1000")) shouldBe 30
+  }
+
+  test ("the HTTP client gets the concurrency, acquisition timeout and pending acquires of the options") {
+    val builder = mock(classOf[NettyNioAsyncHttpClient.Builder])
+    when(builder.maxConcurrency(any[Integer])).thenReturn(builder)
+    when(builder.connectionAcquisitionTimeout(any[Duration])).thenReturn(builder)
+    when(builder.maxPendingConnectionAcquires(any[Integer])).thenReturn(builder)
+
+    val options = S3ConnectorSourceOptions(defaultOptionMap + (SQS_MAX_CONCURRENCY -> "500",
+      SQS_CONNECTION_ACQUISITION_TIMEOUT_SECONDS -> "30", SQS_MAX_PENDING_ACQUIRES -> "5000"))
+    new AsyncSqsClientBuilder[String]().configureHttpClient(builder, options) shouldBe builder
+
+    verify(builder).maxConcurrency(500)
+    verify(builder).connectionAcquisitionTimeout(Duration.ofSeconds(30))
+    verify(builder).maxPendingConnectionAcquires(5000)
+  }
+
+  test ("the HTTP client keeps the SDK limit of pending acquires when the option is not set") {
+    val builder = mock(classOf[NettyNioAsyncHttpClient.Builder])
+    when(builder.maxConcurrency(any[Integer])).thenReturn(builder)
+    when(builder.connectionAcquisitionTimeout(any[Duration])).thenReturn(builder)
+
+    new AsyncSqsClientBuilder[String]().configureHttpClient(builder, S3ConnectorSourceOptions(defaultOptionMap))
+
+    verify(builder).connectionAcquisitionTimeout(Duration.ofSeconds(60))
+    verify(builder, times(0)).maxPendingConnectionAcquires(any[Integer])
   }
 
   test ("run SQS async fetch") {

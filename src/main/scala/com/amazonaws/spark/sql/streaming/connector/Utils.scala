@@ -26,8 +26,9 @@ import org.apache.spark.internal.Logging
 
 object Utils extends Logging{
 
-  // TODO: default values configurable
+  // default of spark.s3conn.sqs.connectionAcquisitionTimeoutSeconds
   val DEFAULT_CONNECTION_ACQUIRE_TIMEOUT = 60 // seconds
+  // TODO: default values configurable
   val DEFAULT_SHUTDOWN_WAIT_TIMEOUT = 180 // seconds
 
   def reportTimeTaken[T](operation: String)(body: => T): T = {
